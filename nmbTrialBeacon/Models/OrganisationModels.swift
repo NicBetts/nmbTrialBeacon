@@ -82,7 +82,7 @@ nonisolated enum OrganisationRef: Hashable, Sendable {
     }
 }
 
-struct OrganisationSummary: Identifiable, Sendable, Hashable {
+nonisolated struct OrganisationSummary: Identifiable, Sendable, Hashable {
     let ref: OrganisationRef
     let displayName: String
     let organisationClass: String

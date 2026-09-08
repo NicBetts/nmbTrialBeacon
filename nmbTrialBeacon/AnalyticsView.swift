@@ -283,36 +283,7 @@ private struct AnalyticsSection: View {
                         .padding(.vertical, 8)
                 } else {
                     ForEach(Array(visible.enumerated()), id: \.element.id) { index, item in
-                        NavigationLink(value: TrialListRequest(
-                            title: listTitle(for: item),
-                            filter: filter(for: item)
-                        )) {
-                            HStack(spacing: 10) {
-                                Text("\(index + 1)")
-                                    .font(.caption).fontWeight(.semibold)
-                                    .foregroundStyle(index == 0 ? .white : .secondary)
-                                    .frame(width: 22, height: 22)
-                                    .background(index == 0 ? color : Color(.tertiarySystemFill), in: Circle())
-                                if kind == .condition {
-                                    ConditionDomainIcon(condition: displayName(for: item))
-                                        .font(.subheadline)
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: 18, alignment: .center)
-                                }
-                                Text(label(for: item))
-                                    .font(.subheadline).lineLimit(1)
-                                    .foregroundStyle(.primary)
-                                Spacer(minLength: 0)
-                                Text(percent(item.count))
-                                    .font(.subheadline).fontWeight(.medium)
-                                    .foregroundStyle(.secondary)
-                                    .monospacedDigit()
-                            }
-                            .padding(.vertical, 6)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityHint("Shows matching trials")
+                        rankingRowLink(index: index, item: item)
                     }
 
                     if canExpand {
@@ -334,6 +305,67 @@ private struct AnalyticsSection: View {
         }
         .onChange(of: data.map(\.id)) { _, _ in
             expanded = false
+        }
+    }
+
+    @ViewBuilder
+    private func rankingRowLink(index: Int, item: DimensionCount) -> some View {
+        // Sponsors / collaborators open the organisation page; other ranks open a trial list.
+        if let organisationRoute = organisationRoute(for: item) {
+            NavigationLink(value: organisationRoute) {
+                rankingRow(index: index, item: item)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Opens organisation")
+        } else {
+            NavigationLink(value: TrialListRequest(
+                title: listTitle(for: item),
+                filter: filter(for: item)
+            )) {
+                rankingRow(index: index, item: item)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Shows matching trials")
+        }
+    }
+
+    private func rankingRow(index: Int, item: DimensionCount) -> some View {
+        HStack(spacing: 10) {
+            Text("\(index + 1)")
+                .font(.caption).fontWeight(.semibold)
+                .foregroundStyle(index == 0 ? .white : .secondary)
+                .frame(width: 22, height: 22)
+                .background(index == 0 ? color : Color(.tertiarySystemFill), in: Circle())
+            if kind == .condition {
+                ConditionDomainIcon(condition: displayName(for: item))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 18, alignment: .center)
+            }
+            Text(label(for: item))
+                .font(.subheadline).lineLimit(1)
+                .foregroundStyle(.primary)
+            Spacer(minLength: 0)
+            Text(percent(item.count))
+                .font(.subheadline).fontWeight(.medium)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+        }
+        .padding(.vertical, 6)
+        .contentShape(Rectangle())
+    }
+
+    private func organisationRoute(for item: DimensionCount) -> OrganisationRoute? {
+        switch kind {
+        case .leadSponsor:
+            let name = item.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return nil }
+            return OrganisationRoute(leadSponsor: name)
+        case .collaborator:
+            guard let id = Int64(item.value) else { return nil }
+            return OrganisationRoute(collaboratorId: id)
+        default:
+            return nil
         }
     }
 

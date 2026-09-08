@@ -167,7 +167,7 @@ enum SiteBrowserMode: String, CaseIterable, Identifiable, Sendable, Hashable {
 }
 
 /// Stable identity for navigation / recently viewed across schema versions.
-enum SiteRef: Hashable, Sendable {
+nonisolated enum SiteRef: Hashable, Sendable {
     /// Schema v10+ unified row.
     case site(Int64)
     /// Schema v9 soft identity (`facility|city|country`).
@@ -230,7 +230,7 @@ nonisolated enum SiteSoftKey {
     }
 }
 
-struct SiteSummary: Identifiable, Sendable, Hashable {
+nonisolated struct SiteSummary: Identifiable, Sendable, Hashable {
     let ref: SiteRef
     let displayName: String
     let city: String?

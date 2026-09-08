@@ -15,6 +15,8 @@ struct PulseOnThisDaySection: View {
     var loading: Bool = false
     var tablePresent: Bool = true
 
+    @Environment(\.homeLandscapeLayout) private var landscapeLayout
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("On This Day")
@@ -54,6 +56,7 @@ struct PulseOnThisDaySection: View {
                 )
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: landscapeLayout ? .infinity : nil, alignment: .topLeading)
     }
 
     private func yearsAgoLine(_ item: PulseOnThisDay) -> String {
@@ -71,6 +74,8 @@ struct PulseInterestingTrialSection: View {
     let item: PulseInterestingTrial?
     var loading: Bool = false
     var tablePresent: Bool = true
+
+    @Environment(\.homeLandscapeLayout) private var landscapeLayout
 
     @ViewBuilder
     var body: some View {
@@ -92,6 +97,7 @@ struct PulseInterestingTrialSection: View {
                     nctId: item.nctId
                 )
             }
+            .frame(maxWidth: .infinity, maxHeight: landscapeLayout ? .infinity : nil, alignment: .topLeading)
         } else if loading {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Interesting Trial")
@@ -104,6 +110,7 @@ struct PulseInterestingTrialSection: View {
                         in: RoundedRectangle(cornerRadius: 16, style: .continuous)
                     )
             }
+            .frame(maxWidth: .infinity, maxHeight: landscapeLayout ? .infinity : nil, alignment: .topLeading)
         } else if !tablePresent {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Interesting Trial")
@@ -119,6 +126,7 @@ struct PulseInterestingTrialSection: View {
                     in: RoundedRectangle(cornerRadius: 16, style: .continuous)
                 )
             }
+            .frame(maxWidth: .infinity, maxHeight: landscapeLayout ? .infinity : nil, alignment: .topLeading)
         }
     }
 
@@ -134,14 +142,15 @@ struct PulseInterestingTrialSection: View {
 
 struct PulseResearchMomentumSection: View {
     @Environment(TrialDataService.self) private var data
+    @Environment(\.homeLandscapeLayout) private var landscapeLayout
     @State private var growth: [PulseConditionGrowth] = []
     @State private var tablePresent = false
     @State private var loading = true
 
-    private let columns = [
-        GridItem(.flexible(), spacing: 10),
-        GridItem(.flexible(), spacing: 10)
-    ]
+    private var columns: [GridItem] {
+        let count = landscapeLayout ? 3 : 2
+        return Array(repeating: GridItem(.flexible(), spacing: 10), count: count)
+    }
     private let imageHeight: CGFloat = 72
     private let gridLimit = 6
     private let minGrowthRatio = 2.0
@@ -153,13 +162,13 @@ struct PulseResearchMomentumSection: View {
                 momentumChrome {
                     PulseLoadingRow()
                 }
-            } else if !growth.isEmpty {
+            } else if !displayedGrowth.isEmpty {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Research Momentum")
                         .font(.title2.bold())
 
                     LazyVGrid(columns: columns, spacing: 10) {
-                        ForEach(growth) { row in
+                        ForEach(displayedGrowth) { row in
                             NavigationLink(value: TrialListRequest(
                                 title: row.condition,
                                 filter: TrialFilter(conditions: [row.condition])
@@ -182,6 +191,16 @@ struct PulseResearchMomentumSection: View {
             // Filtered empty (nothing > 2×) → hide the section.
         }
         .task { await load() }
+    }
+
+    /// Drop a trailing partial row so 2-col (portrait) and 3-col (landscape) both look even.
+    private var displayedGrowth: [PulseConditionGrowth] {
+        let columnCount = landscapeLayout ? 3 : 2
+        var rows = growth
+        while !rows.isEmpty, rows.count % columnCount != 0 {
+            rows.removeLast()
+        }
+        return rows
     }
 
     private func momentumChrome<Content: View>(@ViewBuilder content: () -> Content) -> some View {
@@ -246,10 +265,7 @@ struct PulseResearchMomentumSection: View {
             guard let ratio = row.growthRatio, ratio.isFinite else { return false }
             return ratio > minGrowthRatio
         }
-        var next = Array(qualified.prefix(gridLimit))
-        if next.count % 2 == 1 {
-            next.removeLast()
-        }
+        let next = Array(qualified.prefix(gridLimit))
         growth = next
     }
 
@@ -273,8 +289,14 @@ struct PulseSpotlightPhotoBandCard: View {
     let condition: String?
     let nctId: String
 
-    /// Shared with Recruiting Near You — not a system size; ~100 reads well with title + meta.
-    private let bandHeight: CGFloat = 100
+    @Environment(\.homeLandscapeLayout) private var landscapeLayout
+
+    private var bandHeight: CGFloat {
+        landscapeLayout
+            ? HomeLayout.landscapeCardMediaHeight
+            : HomeLayout.portraitPulseMediaHeight
+    }
+
     private let titleBlockHeight: CGFloat = 40
 
     var body: some View {
@@ -282,58 +304,84 @@ struct PulseSpotlightPhotoBandCard: View {
 
         NavigationLink(value: nctId) {
             VStack(alignment: .leading, spacing: 0) {
-                ZStack(alignment: .bottomLeading) {
-                    Image(assetName)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(maxWidth: .infinity)
-                        .frame(height: bandHeight)
-                        .clipped()
+                photoBand(assetName: assetName)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: bandHeight)
+                    .clipped()
 
-                    LinearGradient(
-                        colors: [.black.opacity(0.5), .clear],
-                        startPoint: .bottom,
-                        endPoint: .top
-                    )
-                    .allowsHitTesting(false)
-
-                    Text(eyebrow)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
-                        .lineLimit(1)
-                        .padding(12)
-                }
-                .frame(height: bandHeight)
-                .clipped()
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, minHeight: titleBlockHeight, alignment: .topLeading)
-
-                    HStack(spacing: 4) {
-                        if let condition, !condition.isEmpty {
-                            Image(systemName: ConditionDomainCatalog.shared.symbolName(for: condition))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .symbolRenderingMode(.hierarchical)
-                        }
-                        PulseMetaRow(parts: meta)
-                    }
-                }
-                .padding(EdgeInsets(top: 12, leading: 16, bottom: 16, trailing: 16))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(.secondarySystemGroupedBackground))
+                textBlock
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(.secondarySystemGroupedBackground))
             }
+            .frame(maxWidth: .infinity, maxHeight: landscapeLayout ? .infinity : nil, alignment: .top)
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
         .buttonStyle(.plain)
         .trialWatchlistContextMenu(nctId: nctId)
+        .frame(maxWidth: .infinity, maxHeight: landscapeLayout ? .infinity : nil, alignment: .top)
+    }
+
+    private func photoBand(assetName: String) -> some View {
+        ZStack(alignment: .bottomLeading) {
+            Image(assetName)
+                .resizable()
+                .scaledToFill()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+
+            LinearGradient(
+                colors: [.black.opacity(0.5), .clear],
+                startPoint: .bottom,
+                endPoint: .top
+            )
+            .allowsHitTesting(false)
+
+            Text(eyebrow)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
+                .lineLimit(2)
+                .padding(12)
+        }
+    }
+
+    private var textBlock: some View {
+        // Match Featured / Recruiting Near You: title + badge-height row + caption row.
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(landscapeLayout ? 3 : 2)
+                .multilineTextAlignment(.leading)
+                .frame(
+                    maxWidth: .infinity,
+                    minHeight: landscapeLayout
+                        ? HomeLayout.landscapeCardTitleMinHeight
+                        : titleBlockHeight,
+                    alignment: .topLeading
+                )
+
+            HStack(spacing: 4) {
+                if let condition, !condition.isEmpty {
+                    Image(systemName: ConditionDomainCatalog.shared.symbolName(for: condition))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .symbolRenderingMode(.hierarchical)
+                }
+                PulseMetaRow(parts: meta)
+            }
+            .lineLimit(1)
+
+            // Same caption slot Featured / Nearby reserve so bases align in landscape.
+            Text(" ")
+                .font(.caption)
+                .opacity(0)
+                .accessibilityHidden(true)
+                .frame(height: landscapeLayout ? nil : 0)
+                .clipped()
+        }
     }
 }
 

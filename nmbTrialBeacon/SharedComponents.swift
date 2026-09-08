@@ -374,3 +374,87 @@ struct ClinicalTrialsAttributionBlock: View {
         .accessibilityElement(children: .combine)
     }
 }
+
+// MARK: - Home iPad landscape layout
+
+/// True on regular-width landscape canvases (iPad landscape). Portrait and
+/// iPhone keep the stacked Home; landscape uses a 2×2 editorial grid and a
+/// denser Momentum column count.
+private struct HomeLandscapeLayoutKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var homeLandscapeLayout: Bool {
+        get { self[HomeLandscapeLayoutKey.self] }
+        set { self[HomeLandscapeLayoutKey.self] = newValue }
+    }
+}
+
+enum HomeLayout {
+    /// Shared photo/map band for all four landscape Home cards.
+    static let landscapeCardMediaHeight: CGFloat = 160
+    /// Reserved title (~3 lines of subheadline) so all landscape card bases match.
+    static let landscapeCardTitleMinHeight: CGFloat = 60
+    /// Portrait Pulse photo band (On This Day / Interesting).
+    static let portraitPulseMediaHeight: CGFloat = 100
+
+    static func isLandscapeRegular(
+        viewport: CGSize,
+        horizontalSizeClass: UserInterfaceSizeClass?
+    ) -> Bool {
+        guard horizontalSizeClass == .regular else { return false }
+
+        #if canImport(UIKit)
+        // Prefer the active window scene’s interface orientation — measuring
+        // ScrollView geometry is unreliable because content is always tall.
+        if let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            switch scene.effectiveGeometry.interfaceOrientation {
+            case .landscapeLeft, .landscapeRight:
+                return true
+            case .portrait, .portraitUpsideDown:
+                return false
+            default:
+                break
+            }
+        }
+        #endif
+
+        guard viewport.width > 0, viewport.height > 0 else { return false }
+        return viewport.width > viewport.height + 20
+    }
+}
+
+/// Side-by-side Home tiles that share the tallest child’s height (Featured = Near You).
+struct EqualHeightHStack: Layout {
+    var spacing: CGFloat = 16
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let count = subviews.count
+        guard count > 0 else { return .zero }
+        let width = proposal.width ?? 0
+        let gaps = spacing * CGFloat(max(0, count - 1))
+        let childWidth = max(0, (width - gaps) / CGFloat(count))
+        let childProposal = ProposedViewSize(width: childWidth, height: nil)
+        let height = subviews.map { $0.sizeThatFits(childProposal).height }.max() ?? 0
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let count = subviews.count
+        guard count > 0 else { return }
+        let gaps = spacing * CGFloat(max(0, count - 1))
+        let childWidth = max(0, (bounds.width - gaps) / CGFloat(count))
+        var x = bounds.minX
+        for subview in subviews {
+            subview.place(
+                at: CGPoint(x: x, y: bounds.minY),
+                proposal: ProposedViewSize(width: childWidth, height: bounds.height)
+            )
+            x += childWidth + spacing
+        }
+    }
+}

@@ -76,6 +76,7 @@ struct HomeView: View {
     @Environment(AIMatchingService.self) private var ai
     @Environment(LocationService.self) private var location
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @Query private var userProfiles: [UserProfile]
     @Query(sort: \FavouriteOrganisation.favoritedAt, order: .reverse)
@@ -97,45 +98,38 @@ struct HomeView: View {
     @State private var interestingTrial: PulseInterestingTrial?
     @State private var pulseTablesPresent = (onThisDay: false, interesting: false)
     @State private var articlesLoading = true
+    @State private var viewportSize: CGSize = .zero
 
     private var resolvedProfile: UserProfile? { profile ?? userProfiles.first }
+
+    private var useLandscapeHome: Bool {
+        HomeLayout.isLandscapeRegular(
+            viewport: viewportSize,
+            horizontalSizeClass: horizontalSizeClass
+        )
+    }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 22) {
-                    if let days = data.dataAgeDays, days >= 7 {
+                    if let days = data.dataAgeDays, days >= DataFreshnessBanner.warningAfterDays {
                         DataFreshnessBanner(daysOld: days)
                     }
 
-                    if let featured {
-                        FeaturedTrialSection(pick: featured)
+                    if useLandscapeHome {
+                        landscapeEditorialGrid
+                    } else {
+                        portraitEditorialStack
                     }
 
                     DashboardCardsSection()
-
-                    // Only insert when we have a hit — an empty LazyVStack child
-                    // never lays out, so its `.task` would never run (and would
-                    // never request location permission).
-                    if let nearbySpotlight {
-                        HomeRecruitingNearYouSection(spotlight: nearbySpotlight)
-                    }
-
-                    PulseOnThisDaySection(
-                        item: onThisDay,
-                        loading: articlesLoading,
-                        tablePresent: pulseTablesPresent.onThisDay
-                    )
-                    PulseInterestingTrialSection(
-                        item: interestingTrial,
-                        loading: articlesLoading,
-                        tablePresent: pulseTablesPresent.interesting
-                    )
                     PulseResearchMomentumSection()
                 }
                 .padding()
             }
             .background(Color(.systemGroupedBackground))
+            .environment(\.homeLandscapeLayout, useLandscapeHome)
             .scrollEdgeEffectStyle(.soft, for: .top)
             .scrollEdgeEffectStyle(.soft, for: .bottom)
             .navigationTitle("TrialBeacon")
@@ -178,6 +172,68 @@ struct HomeView: View {
                 await loadHomeArticles()
             }
         }
+        // Measure the navigation canvas (window), not ScrollView content height —
+        // content is always taller than wide, which previously blocked landscape.
+        .onGeometryChange(for: CGSize.self) { proxy in
+            proxy.size
+        } action: { _, newSize in
+            viewportSize = newSize
+        }
+    }
+
+    /// iPhone / iPad portrait — one editorial column (existing order).
+    @ViewBuilder
+    private var portraitEditorialStack: some View {
+        if let featured {
+            FeaturedTrialSection(pick: featured)
+        }
+        // Only insert when we have a hit — an empty LazyVStack child never lays
+        // out, so its `.task` would never run (and would never request location).
+        if let nearbySpotlight {
+            HomeRecruitingNearYouSection(spotlight: nearbySpotlight)
+        }
+        PulseOnThisDaySection(
+            item: onThisDay,
+            loading: articlesLoading,
+            tablePresent: pulseTablesPresent.onThisDay
+        )
+        PulseInterestingTrialSection(
+            item: interestingTrial,
+            loading: articlesLoading,
+            tablePresent: pulseTablesPresent.interesting
+        )
+    }
+
+    /// iPad landscape — 2×2: Featured | Near You / On This Day | Interesting.
+    private var landscapeEditorialGrid: some View {
+        VStack(spacing: 16) {
+            EqualHeightHStack(spacing: 16) {
+                if let featured {
+                    FeaturedTrialSection(pick: featured)
+                }
+                if let nearbySpotlight {
+                    HomeRecruitingNearYouSection(spotlight: nearbySpotlight)
+                }
+            }
+
+            EqualHeightHStack(spacing: 16) {
+                PulseOnThisDaySection(
+                    item: onThisDay,
+                    loading: articlesLoading,
+                    tablePresent: pulseTablesPresent.onThisDay
+                )
+                if interestingTrial != nil || articlesLoading {
+                    PulseInterestingTrialSection(
+                        item: interestingTrial,
+                        loading: articlesLoading,
+                        tablePresent: pulseTablesPresent.interesting
+                    )
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Home highlights")
     }
 
     private var homeArticlesToken: String {
@@ -235,11 +291,12 @@ struct HomeView: View {
         featuredContext.radiusMiles = nearbyRadiusMiles
         featuredContext.excludedNctIds = log.previousIds
         featuredContext.preferredNctId = log.todaysId
+        let featuredContextSnapshot = featuredContext
 
         async let capsTask = data.pulseCapabilities()
         async let dayTask = data.pulseOnThisDay()
         async let interestingTask = data.pulseInterestingTrial()
-        async let featuredTask = FeaturedTrialEngine.pick(data: data, context: featuredContext)
+        async let featuredTask = FeaturedTrialEngine.pick(data: data, context: featuredContextSnapshot)
         async let nearbyHitsTask: [NearbyTrial] = {
             guard let coordinate else { return [] }
             return await data.nearbyRecruiting(
@@ -269,9 +326,10 @@ struct HomeView: View {
 
         var pick = await featuredTask
         if let current = pick, reserved.contains(current.trial.nctId) {
-            featuredContext.reservedEditorialNctIds = reserved
-            featuredContext.preferredNctId = nil
-            pick = await FeaturedTrialEngine.pick(data: data, context: featuredContext)
+            var retryContext = featuredContextSnapshot
+            retryContext.reservedEditorialNctIds = reserved
+            retryContext.preferredNctId = nil
+            pick = await FeaturedTrialEngine.pick(data: data, context: retryContext)
         }
         if let pick {
             log.record(nctId: pick.trial.nctId)
@@ -475,13 +533,19 @@ struct InfoTile: View {
 }
 
 struct DataFreshnessBanner: View {
+    /// Show the Home banner once the bundled snapshot is this old (or older).
+    static let warningAfterDays = 60
+    /// Stronger (red) treatment past this age.
+    static let urgentAfterDays = 90
+
     let daysOld: Int
 
-    private var color: Color { daysOld > 30 ? .red : .orange }
+    private var isUrgent: Bool { daysOld >= Self.urgentAfterDays }
+    private var color: Color { isUrgent ? .red : .orange }
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: daysOld > 30 ? "exclamationmark.triangle.fill" : "clock.badge.exclamationmark")
+            Image(systemName: isUrgent ? "exclamationmark.triangle.fill" : "clock.badge.exclamationmark")
                 .font(.title3)
                 .foregroundStyle(color)
                 .symbolRenderingMode(.hierarchical)

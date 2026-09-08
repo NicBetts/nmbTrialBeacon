@@ -82,13 +82,13 @@ TrialBeacon is a **privacy-first, fully offline** clinical-trial discovery app. 
 
 **Order (top → bottom):**
 
-1. Data freshness banner if snapshot age ≥ 7 days (stronger treatment ~30+ days)
+1. Data freshness banner if snapshot age ≥ **60** days (stronger / red treatment ≥ **90** days)
 2. **Dashboard cards** — four metrics, all “Last 30 days” (footnote outside the cards)
    - New (first posted)
    - Recruiting (status recruiting + record updated in window — *proxy*, not true “began recruiting” date)
    - Completed / Terminated (status + updated in window)
    - Fit four in a row when possible; otherwise horizontal scroll (`ViewThatFits`)
-   - Tap → filtered `TrialListView`
+   - Tap → pre-seeded Discover (`TrialSearchView` via `TrialListRequest`)
 3. **On This Day** — one spotlight trial from `pulse_on_this_day`
 4. **Interesting Trial** — one daily pick from `pulse_interesting_trial`
 5. **Featured Studies** — profile recommendations *or* Editor’s Picks carousel
@@ -118,6 +118,7 @@ Shared cards live in `PulseHighlightSections.swift` so Home and Pulse stay in sy
 - Sort on search results is real (bm25/rank vs date/title columns)
 - Filter sheet: status, phase, study type, country, conditions, sex, age group, recency, active-only
 - Filters persist via `SavedFilters`
+- Home / Analytics / org / site / Pulse drill-downs push `TrialListRequest` → same `TrialSearchView` with the filter pre-seeded (`restoreLastFilter: false`); nav title keeps the entry context
 - Browse: keyset pagination; Search: offset pagination; page size ~40; cancel previous FTS on new keystrokes
 - Flat list rows + hairline dividers (not stacked cards under glass)
 - Optional Apple Intelligence “Describe a search” when ready
@@ -139,6 +140,7 @@ Shared cards live in `PulseHighlightSections.swift` so Home and Pulse stay in sy
 - Glass toggles: Active only, Exclude Healthy (v6 scopes)
 - Overview + dimension rankings + year charts + conditions-by-year
 - Year charts floor at ~1950 (1900 placeholders are junk); optional “show earlier”
+- Ranking / chart taps → pre-seeded Discover (`TrialListRequest` → `TrialSearchView`) so users can search and refine further
 
 ### 5.6 Settings / Profile / Onboarding
 

@@ -353,9 +353,14 @@ nonisolated struct FeaturedTrialLog {
 
 struct FeaturedTrialSection: View {
     let pick: FeaturedTrialPick
+    @Environment(\.homeLandscapeLayout) private var landscapeLayout
 
-    private let sceneHeight: CGFloat = 168
+    private let portraitMediaHeight: CGFloat = 148
     private static let showDistanceMaxMeters = 200 * NearbyDistance.metersPerMile
+
+    private var mediaHeight: CGFloat {
+        landscapeLayout ? HomeLayout.landscapeCardMediaHeight : portraitMediaHeight
+    }
 
     var body: some View {
         let condition = pick.trial.primaryCondition
@@ -367,65 +372,17 @@ struct FeaturedTrialSection: View {
 
             NavigationLink(value: pick.trial.nctId) {
                 VStack(alignment: .leading, spacing: 0) {
-                    ZStack(alignment: .bottomLeading) {
-                        Image(assetName)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(maxWidth: .infinity)
-                            .frame(height: sceneHeight)
-                            .clipped()
+                    photoBand(assetName: assetName, condition: condition)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: mediaHeight)
+                        .clipped()
 
-                        LinearGradient(
-                            colors: [
-                                .black.opacity(0.55),
-                                .black.opacity(0.15),
-                                .clear
-                            ],
-                            startPoint: .bottom,
-                            endPoint: .top
-                        )
-                        .allowsHitTesting(false)
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            if let reason = pick.reason {
-                                Text(reason)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
-                            }
-                            if let condition, !condition.isEmpty {
-                                Text(condition)
-                                    .font(.caption)
-                                    .foregroundStyle(.white.opacity(0.9))
-                                    .shadow(color: .black.opacity(0.3), radius: 2, y: 1)
-                            }
-                        }
-                        .padding(14)
-                    }
-                    .frame(height: sceneHeight)
-                    .clipped()
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(pick.trial.briefTitle)
-                            .font(.title3.weight(.bold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(3)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .multilineTextAlignment(.leading)
-
-                        StatusBadge(status: pick.trial.statusDisplay)
-
-                        if let footnote {
-                            Text(footnote)
-                                .font(.caption)
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
-                        }
-                    }
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(.secondarySystemGroupedBackground))
+                    textBlock
+                        .padding(16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(.secondarySystemGroupedBackground))
                 }
+                .frame(maxWidth: .infinity, maxHeight: landscapeLayout ? .infinity : nil, alignment: .top)
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -436,6 +393,69 @@ struct FeaturedTrialSection: View {
             .buttonStyle(.plain)
             .trialWatchlistContextMenu(nctId: pick.trial.nctId)
             .accessibilityLabel(accessibilitySummary)
+            .frame(maxWidth: .infinity, maxHeight: landscapeLayout ? .infinity : nil, alignment: .top)
+        }
+        .frame(maxWidth: .infinity, maxHeight: landscapeLayout ? .infinity : nil, alignment: .topLeading)
+    }
+
+    private func photoBand(assetName: String, condition: String?) -> some View {
+        ZStack(alignment: .bottomLeading) {
+            Image(assetName)
+                .resizable()
+                .scaledToFill()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+
+            LinearGradient(
+                colors: [
+                    .black.opacity(0.55),
+                    .black.opacity(0.15),
+                    .clear
+                ],
+                startPoint: .bottom,
+                endPoint: .top
+            )
+            .allowsHitTesting(false)
+
+            VStack(alignment: .leading, spacing: 4) {
+                if let reason = pick.reason {
+                    Text(reason)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
+                }
+                if let condition, !condition.isEmpty {
+                    Text(condition)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.9))
+                        .shadow(color: .black.opacity(0.3), radius: 2, y: 1)
+                }
+            }
+            .padding(14)
+        }
+    }
+
+    private var textBlock: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(pick.trial.briefTitle)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(3)
+                .multilineTextAlignment(.leading)
+                .frame(
+                    maxWidth: .infinity,
+                    minHeight: landscapeLayout ? HomeLayout.landscapeCardTitleMinHeight : 0,
+                    alignment: .topLeading
+                )
+
+            StatusBadge(status: pick.trial.statusDisplay)
+
+            Text(footnote ?? " ")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .opacity(footnote == nil ? 0 : 1)
+                .lineLimit(1)
+                .accessibilityHidden(footnote == nil)
         }
     }
 

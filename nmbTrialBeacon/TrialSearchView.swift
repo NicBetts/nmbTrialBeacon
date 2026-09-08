@@ -48,6 +48,7 @@ struct TrialSearchView: View {
     private let autoFocusSearch: Bool
     /// When false (saved-search / filtered launches), do not merge last session filters.
     private let restoreLastFilter: Bool
+    private let navigationTitleText: String
 
     init(
         initialFilter: TrialFilter = TrialFilter(),
@@ -55,7 +56,8 @@ struct TrialSearchView: View {
         initialScope: TrialSearchScope = .all,
         initialSort: TrialSort = .lastUpdatedDesc,
         autoFocusSearch: Bool = false,
-        restoreLastFilter: Bool = true
+        restoreLastFilter: Bool = true,
+        navigationTitle: String = "Search Trials"
     ) {
         _filter = State(initialValue: initialFilter)
         _searchText = State(initialValue: initialSearch)
@@ -63,6 +65,7 @@ struct TrialSearchView: View {
         _sort = State(initialValue: initialSort)
         self.autoFocusSearch = autoFocusSearch
         self.restoreLastFilter = restoreLastFilter
+        self.navigationTitleText = navigationTitle
     }
 
     init(launch: SavedSearches.Launch, autoFocusSearch: Bool = false) {
@@ -124,7 +127,7 @@ struct TrialSearchView: View {
             resultsArea
         }
         .background(Color(.systemGroupedBackground))
-        .navigationTitle("Search Trials")
+        .navigationTitle(navigationTitleText)
         .navigationBarTitleDisplayMode(.inline)
         // TrialListRequest / OrganisationRoute / SiteRoute come from the parent
         // stack’s `trialNavigationDestinations()` — registering them again here
@@ -635,10 +638,11 @@ private extension TrialSearchScope {
     }
 }
 
-// MARK: - Pushed filtered list (used by Home / Analytics / detail org links)
+// MARK: - Pushed filtered Discover (Home / Analytics / org / site / Pulse)
 
-/// Typed navigation value — destination-style `NavigationLink { TrialListView }`
+/// Typed navigation value — destination-style `NavigationLink { TrialSearchView }`
 /// inside `LazyVStack` breaks the stack on recent iOS; push this instead.
+/// Lands on Discover with the filter pre-seeded so users can search/refine further.
 struct TrialListRequest: Hashable, Sendable {
     let title: String
     let filter: TrialFilter
@@ -646,11 +650,16 @@ struct TrialListRequest: Hashable, Sendable {
 }
 
 extension View {
-    /// Registers filtered-list + trial-detail destinations for a tab's `NavigationStack`.
+    /// Registers filtered Discover + trial-detail destinations for a tab's `NavigationStack`.
     func trialNavigationDestinations() -> some View {
         self
             .navigationDestination(for: TrialListRequest.self) { request in
-                TrialListView(title: request.title, filter: request.filter, sort: request.sort)
+                TrialSearchView(
+                    initialFilter: request.filter,
+                    initialSort: request.sort,
+                    restoreLastFilter: false,
+                    navigationTitle: request.title
+                )
             }
             .navigationDestination(for: NearbyStudiesRoute.self) { route in
                 NearbyStudiesView(focusedNctId: route.focusedNctId, initialAnchor: route.anchor)

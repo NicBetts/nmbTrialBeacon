@@ -14,10 +14,14 @@ import SwiftUI
 struct HomeRecruitingNearYouSection: View {
     let spotlight: NearbyTrial
     @Environment(LocationService.self) private var location
+    @Environment(\.homeLandscapeLayout) private var landscapeLayout
 
-    /// Match On This Day / Interesting photo-band height.
-    private let mapHeight: CGFloat = 100
-    private let titleBlockHeight: CGFloat = 40
+    /// Portrait map band — landscape uses `HomeLayout.landscapeCardMediaHeight`.
+    private let portraitMapHeight: CGFloat = 100
+
+    private var mediaHeight: CGFloat {
+        landscapeLayout ? HomeLayout.landscapeCardMediaHeight : portraitMapHeight
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -25,50 +29,7 @@ struct HomeRecruitingNearYouSection: View {
                 .font(.title2.bold())
 
             NavigationLink(value: NearbyStudiesRoute(focusedNctId: spotlight.trial.nctId)) {
-                VStack(alignment: .leading, spacing: 0) {
-                    ZStack(alignment: .bottomLeading) {
-                        heroMap
-                            .frame(maxWidth: .infinity)
-                            .frame(height: mapHeight)
-                            .clipped()
-
-                        LinearGradient(
-                            colors: [.black.opacity(0.45), .clear],
-                            startPoint: .bottom,
-                            endPoint: .top
-                        )
-                        .allowsHitTesting(false)
-
-                        Text(spotlight.distanceLabel)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
-                            .padding(12)
-                    }
-                    .frame(height: mapHeight)
-                    .clipped()
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(spotlight.trial.briefTitle)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                            .frame(maxWidth: .infinity, minHeight: titleBlockHeight, alignment: .topLeading)
-
-                        StatusBadge(status: spotlight.trial.statusDisplay)
-
-                        Text(spotlight.siteLabel)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    .padding(EdgeInsets(top: 12, leading: 16, bottom: 16, trailing: 16))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(.secondarySystemGroupedBackground))
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                cardBody
             }
             .buttonStyle(.plain)
             .trialWatchlistContextMenu(nctId: spotlight.trial.nctId)
@@ -76,6 +37,69 @@ struct HomeRecruitingNearYouSection: View {
             .accessibilityLabel(
                 "\(spotlight.trial.briefTitle), \(spotlight.trial.statusDisplay), \(spotlight.siteLabel), \(spotlight.distanceLabel)"
             )
+            .frame(maxWidth: .infinity, maxHeight: landscapeLayout ? .infinity : nil, alignment: .top)
+        }
+        .frame(maxWidth: .infinity, maxHeight: landscapeLayout ? .infinity : nil, alignment: .topLeading)
+    }
+
+    private var cardBody: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            mapBand
+                .frame(maxWidth: .infinity)
+                .frame(height: mediaHeight)
+                .clipped()
+
+            textBlock
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(.secondarySystemGroupedBackground))
+        }
+        .frame(maxWidth: .infinity, maxHeight: landscapeLayout ? .infinity : nil, alignment: .top)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private var mapBand: some View {
+        ZStack(alignment: .bottomLeading) {
+            heroMap
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+
+            LinearGradient(
+                colors: [.black.opacity(0.45), .clear],
+                startPoint: .bottom,
+                endPoint: .top
+            )
+            .allowsHitTesting(false)
+
+            Text(spotlight.distanceLabel)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
+                .padding(12)
+        }
+    }
+
+    private var textBlock: some View {
+        // Match Featured’s landscape text chrome (font, line reserve, padding).
+        VStack(alignment: .leading, spacing: 8) {
+            Text(spotlight.trial.briefTitle)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(3)
+                .multilineTextAlignment(.leading)
+                .frame(
+                    maxWidth: .infinity,
+                    minHeight: landscapeLayout ? HomeLayout.landscapeCardTitleMinHeight : 40,
+                    alignment: .topLeading
+                )
+
+            StatusBadge(status: spotlight.trial.statusDisplay)
+
+            Text(spotlight.siteLabel)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
     }
 
@@ -100,7 +124,7 @@ struct HomeRecruitingNearYouSection: View {
                                 .frame(width: 36, height: 36)
                             Circle()
                                 .fill(Color.green)
-                                .frame(width: 14, height: 14)
+                                .frame(width: 12, height: 12)
                                 .overlay(Circle().stroke(.white, lineWidth: 2))
                         }
                     }
