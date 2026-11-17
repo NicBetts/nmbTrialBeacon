@@ -12,6 +12,12 @@ import CoreLocation
 // MARK: - Tab shell
 
 struct MainTabView: View {
+    /// Duo (and any vertical-bar pose) reports a large leading/trailing safe
+    /// area for the side chrome. Minimize-on-scroll turns that bar into a
+    /// floating pill that overlays content — fine for bottom tabs on iPhone,
+    /// broken for Duo closed portrait. Keep minimize only when chrome is bottom.
+    @State private var usesVerticalTabChrome = false
+
     var body: some View {
         @Bindable var router = AppRouter.shared
 
@@ -34,7 +40,11 @@ struct MainTabView: View {
                 SettingsView()
             }
         }
-        .tabBarMinimizeBehavior(.onScrollDown)
+        .tabBarMinimizeBehavior(usesVerticalTabChrome ? .never : .onScrollDown)
+        .onGeometryChange(for: Bool.self) { proxy in
+            // Vertical tab/status column is ~84pt; normal iPhone L/R insets are 0.
+            proxy.safeAreaInsets.leading >= 60 || proxy.safeAreaInsets.trailing >= 60
+        } action: { usesVerticalTabChrome = $0 }
     }
 }
 

@@ -377,9 +377,9 @@ struct ClinicalTrialsAttributionBlock: View {
 
 // MARK: - Home iPad landscape layout
 
-/// True on regular-width landscape canvases (iPad landscape). Portrait and
-/// iPhone keep the stacked Home; landscape uses a 2×2 editorial grid and a
-/// denser Momentum column count.
+/// True on regular-width landscape canvases (iPad landscape, Duo open
+/// landscape). Portrait — including Duo open portrait — and compact iPhone
+/// keep the stacked / phone layouts.
 private struct HomeLandscapeLayoutKey: EnvironmentKey {
     static let defaultValue = false
 }

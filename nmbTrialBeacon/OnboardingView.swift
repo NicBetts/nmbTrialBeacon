@@ -49,7 +49,7 @@ struct OnboardingView: View {
 
     private var welcome: some View {
         VStack(spacing: 24) {
-            Spacer()
+            Spacer(minLength: 0)
 
             Image(systemName: "cross.case.circle.fill")
                 .font(.system(size: 84))
@@ -60,11 +60,17 @@ struct OnboardingView: View {
                 Text("Welcome to TrialBeacon")
                     .font(.largeTitle.bold())
                     .multilineTextAlignment(.center)
+                    // Duo outer display is narrow; force wrap instead of a single
+                    // truncated largeTitle line.
+                    .fixedSize(horizontal: false, vertical: true)
+                    .minimumScaleFactor(0.8)
                 Text("Search \(data.totalTrials.formatted()) clinical trials from ClinicalTrials.gov — entirely on your device, with no account and no network.")
                     .font(.body)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            .frame(maxWidth: .infinity)
 
             VStack(alignment: .leading, spacing: 16) {
                 OnboardingPoint(icon: "magnifyingglass",
@@ -77,9 +83,10 @@ struct OnboardingView: View {
                                 title: "Private by design",
                                 message: "Nothing you enter ever leaves this device.")
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, 8)
 
-            Spacer()
+            Spacer(minLength: 0)
 
             Button {
                 step = .conditions
@@ -89,7 +96,10 @@ struct OnboardingView: View {
             .buttonStyle(.glassProminent)
             .controlSize(.large)
         }
-        .padding(28)
+        // Slightly tighter than 28 so Duo’s closed portrait width can wrap titles.
+        .padding(.horizontal, 20)
+        .padding(.vertical, 28)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var conditions: some View {
@@ -227,10 +237,17 @@ private struct OnboardingPoint: View {
                 .symbolRenderingMode(.hierarchical)
                 .frame(width: 28)
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.subheadline.weight(.semibold))
-                Text(message).font(.caption).foregroundStyle(.secondary)
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    // HStack otherwise gives the label its ideal single-line
+                    // width and truncates on Duo’s narrow outer display.
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer(minLength: 0)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }

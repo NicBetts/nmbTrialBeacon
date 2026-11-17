@@ -122,7 +122,8 @@ Shared cards live in `PulseHighlightSections.swift` so Home and Pulse stay in sy
 - Browse: keyset pagination; Search: offset pagination; page size ~40; cancel previous FTS on new keystrokes
 - Flat list rows + hairline dividers (not stacked cards under glass)
 - Optional Apple Intelligence “Describe a search” when ready
-- Landscape: single-row horizontal carousel of compact tiles (Orgs / Sites / Recruiting / Conditions / Interventions)
+- Landscape tiles: equal-width expanded row only in regular-width landscape (iPad + Duo open landscape). Portrait (incl. Duo open portrait) and compact iPhone keep the carousel.
+- Duo closed: keep system vertical tab chrome (no minimize-on-scroll overlay); onboarding/Discover text must wrap in the narrow outer width.
 - Entity browsers: Org + Site lists; Conditions / Interventions use 2-column symbol cards (domain / type iconography); Countries not shipped
 - Organisation detail (v13): publication counts + **10** recent + **See all**; footnote clarifies CTG-linked refs on related trials, not full research output
 - Site detail (v13/v14): same publications pattern; prefers precomputed `site.*_publication_count` (v14), live join fallback on v13

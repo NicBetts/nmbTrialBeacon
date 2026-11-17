@@ -68,6 +68,7 @@ struct DiscoverView: View {
     @Environment(TrialDataService.self) private var data
     @Environment(LocationService.self) private var location
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @Query private var userProfiles: [UserProfile]
     @Query(sort: \FavouriteOrganisation.favoritedAt, order: .reverse)
@@ -208,76 +209,109 @@ struct DiscoverView: View {
             + (data.supportsLookupIntervention ? 1 : 0)
     }
 
+    /// Expanded equal-width row only in regular-width *landscape* (iPad /
+    /// Duo open landscape). Portrait — including Duo open portrait — keeps
+    /// the compact iPhone carousel.
+    private var usesLandscapeCarousel: Bool {
+        !HomeLayout.isLandscapeRegular(
+            viewport: .zero,
+            horizontalSizeClass: horizontalSizeClass
+        )
+    }
+
     private var landscapeBoxes: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    NavigationLink(value: DiscoverRoute.organisationBrowser) {
-                        DiscoverLandscapeCard(
-                            title: "Organisations",
-                            countText: organisationCount.map { $0.formatted() } ?? "—",
-                            systemImage: "building.2"
-                        )
+            if usesLandscapeCarousel {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        landscapeTiles(expanded: false)
                     }
-                    .buttonStyle(.plain)
-
-                    NavigationLink(value: DiscoverRoute.siteBrowser) {
-                        DiscoverLandscapeCard(
-                            title: "Sites",
-                            countText: siteBoxCountText,
-                            systemImage: "mappin.and.ellipse"
-                        )
-                    }
-                    .buttonStyle(.plain)
-
-                    NavigationLink(value: recruitingRoute) {
-                        DiscoverLandscapeCard(
-                            // One line — avoids the cramped “Recruiting / Boston” stack.
-                            title: recruitingCardTitle,
-                            countText: recruitingNearbyCount.map { $0.formatted() } ?? "—",
-                            systemImage: "waveform.path.ecg"
-                        )
-                    }
-                    .buttonStyle(.plain)
-
-                    if data.supportsPopularCondition {
-                        NavigationLink(value: DiscoverRoute.conditionBrowser) {
-                            DiscoverLandscapeCard(
-                                title: "Conditions",
-                                countText: conditionCount.map { $0.formatted() } ?? "—",
-                                systemImage: "heart.text.square"
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    if data.supportsLookupIntervention {
-                        NavigationLink(value: DiscoverRoute.interventionBrowser) {
-                            DiscoverLandscapeCard(
-                                title: "Interventions",
-                                countText: interventionCount.map { $0.formatted() } ?? "—",
-                                systemImage: "pills"
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
+                    .scrollTargetLayout()
                 }
-                .scrollTargetLayout()
-            }
-            .scrollTargetBehavior(.viewAligned)
-            .scrollClipDisabled()
-            .accessibilityHint(landscapeTileCount > 3 ? "Swipe horizontally for more categories" : "")
+                .scrollTargetBehavior(.viewAligned)
+                // Keep clipped: on Duo closed the vertical tab chrome sits in the
+                // trailing safe area; drawing past the clip lands under the bar.
+                .accessibilityHint(landscapeTileCount > 3 ? "Swipe horizontally for more categories" : "")
 
-            if landscapeTileCount > 3 {
-                HStack(spacing: 5) {
-                    Image(systemName: "chevron.left.chevron.right")
-                        .font(.caption2.weight(.semibold))
-                    Text("Swipe for more")
-                        .font(.caption2.weight(.medium))
+                if landscapeTileCount > 3 {
+                    HStack(spacing: 5) {
+                        Image(systemName: "chevron.left.chevron.right")
+                            .font(.caption2.weight(.semibold))
+                        Text("Swipe for more")
+                            .font(.caption2.weight(.medium))
+                    }
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
                 }
-                .foregroundStyle(.tertiary)
-                .accessibilityHidden(true)
+            } else {
+                // Regular-width landscape: equal-width row — no swipe, full counts.
+                HStack(spacing: 12) {
+                    landscapeTiles(expanded: true)
+                }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func landscapeTiles(expanded: Bool) -> some View {
+        NavigationLink(value: DiscoverRoute.organisationBrowser) {
+            DiscoverLandscapeCard(
+                title: "Organisations",
+                countText: organisationCount.map { $0.formatted() } ?? "—",
+                systemImage: "building.2",
+                expanded: expanded
+            )
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: expanded ? .infinity : nil)
+
+        NavigationLink(value: DiscoverRoute.siteBrowser) {
+            DiscoverLandscapeCard(
+                title: "Sites",
+                countText: siteBoxCountText,
+                systemImage: "mappin.and.ellipse",
+                expanded: expanded
+            )
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: expanded ? .infinity : nil)
+
+        NavigationLink(value: recruitingRoute) {
+            DiscoverLandscapeCard(
+                // One line — avoids the cramped “Recruiting / Boston” stack.
+                title: recruitingCardTitle,
+                countText: recruitingNearbyCount.map { $0.formatted() } ?? "—",
+                systemImage: "waveform.path.ecg",
+                expanded: expanded
+            )
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: expanded ? .infinity : nil)
+
+        if data.supportsPopularCondition {
+            NavigationLink(value: DiscoverRoute.conditionBrowser) {
+                DiscoverLandscapeCard(
+                    title: "Conditions",
+                    countText: conditionCount.map { $0.formatted() } ?? "—",
+                    systemImage: "heart.text.square",
+                    expanded: expanded
+                )
+            }
+            .buttonStyle(.plain)
+            .frame(maxWidth: expanded ? .infinity : nil)
+        }
+
+        if data.supportsLookupIntervention {
+            NavigationLink(value: DiscoverRoute.interventionBrowser) {
+                DiscoverLandscapeCard(
+                    title: "Interventions",
+                    countText: interventionCount.map { $0.formatted() } ?? "—",
+                    systemImage: "pills",
+                    expanded: expanded
+                )
+            }
+            .buttonStyle(.plain)
+            .frame(maxWidth: expanded ? .infinity : nil)
         }
     }
 
@@ -1206,35 +1240,46 @@ private struct DiscoverLandscapeCard: View {
     let title: String
     let countText: String
     var systemImage: String = "arrow.up.right"
+    /// Regular-width landscape row: flexible width so full counts fit. Phone / portrait keep fixed tile.
+    var expanded: Bool = false
 
-    /// Matches Home dashboard card height so counts + label breathe.
-    private static let cardWidth: CGFloat = 132
-    private static let cardHeight: CGFloat = 68
+    private static let phoneWidth: CGFloat = 132
+    private static let phoneHeight: CGFloat = 68
+    private static let padHeight: CGFloat = 78
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: expanded ? 10 : 8) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(countText)
-                    // Same size on every tile — do not scale down long counts.
-                    .font(.title3.weight(.bold).monospacedDigit())
+                    .font(expanded
+                          ? .title2.weight(.bold).monospacedDigit()
+                          : .title3.weight(.bold).monospacedDigit())
                     .foregroundStyle(.primary)
                     .contentTransition(.numericText())
                     .lineLimit(1)
+                    // Phone tiles are fixed-width; Duo’s outer display is tighter
+                    // still — allow the count to shrink before truncating.
+                    .minimumScaleFactor(0.75)
                 Spacer(minLength: 0)
                 Image(systemName: systemImage)
-                    .font(.caption.weight(.semibold))
+                    .font((expanded ? Font.footnote : Font.caption).weight(.semibold))
                     .symbolRenderingMode(.hierarchical)
                     .foregroundStyle(.secondary)
             }
             Text(title)
-                .font(.caption.weight(.semibold))
+                .font((expanded ? Font.subheadline : Font.caption).weight(.semibold))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .frame(width: Self.cardWidth, height: Self.cardHeight, alignment: .topLeading)
+        .padding(.horizontal, expanded ? 14 : 12)
+        .padding(.vertical, expanded ? 12 : 10)
+        .frame(
+            width: expanded ? nil : Self.phoneWidth,
+            height: expanded ? Self.padHeight : Self.phoneHeight,
+            alignment: .topLeading
+        )
+        .frame(maxWidth: expanded ? .infinity : nil, alignment: .topLeading)
         .background(
             Color(.secondarySystemGroupedBackground),
             in: RoundedRectangle(cornerRadius: 14, style: .continuous)
