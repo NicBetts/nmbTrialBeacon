@@ -15,6 +15,7 @@ struct nmbTrialBeaconApp: App {
     @State private var sync = SyncService.shared
     @State private var ai = AIMatchingService.shared
     @State private var location = LocationService.shared
+    @State private var network = NetworkMonitor.shared
     @State private var biometricLock = BiometricLockService.shared
 
     @AppStorage("appearanceMode") private var appearanceMode = "system"
@@ -47,6 +48,7 @@ struct nmbTrialBeaconApp: App {
 
     init() {
         NumberPadDoneButton.install()
+        NetworkMonitor.shared.start()
     }
 
     var body: some Scene {
@@ -56,6 +58,7 @@ struct nmbTrialBeaconApp: App {
                 .environment(sync)
                 .environment(ai)
                 .environment(location)
+                .environment(network)
                 .environment(biometricLock)
                 .preferredColorScheme(preferredScheme)
                 .task {

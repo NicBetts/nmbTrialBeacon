@@ -204,7 +204,7 @@ struct TrialSearchView: View {
                 }
             )
         }
-        .sensoryFeedback(.success, trigger: saveConfirmation)
+        .appHaptic(.success, trigger: saveConfirmation)
         .onChange(of: saveConfirmation) { _, confirmed in
             guard confirmed else { return }
             Task {
@@ -544,8 +544,8 @@ private struct DiscoverChrome: View {
         .padding(.horizontal, 16)
         .padding(.top, 8)
         .padding(.bottom, 6)
-        .sensoryFeedback(.selection, trigger: filter)
-        .sensoryFeedback(.selection, trigger: searchScope)
+        .appHaptic(.selection, trigger: filter)
+        .appHaptic(.selection, trigger: searchScope)
     }
 
     @ViewBuilder
@@ -701,6 +701,9 @@ extension View {
             }
             .navigationDestination(for: String.self) { nctId in
                 TrialDetailView(nctId: nctId)
+            }
+            .navigationDestination(for: ChangesRoute.self) { route in
+                ChangesSinceCopyView(route: route)
             }
     }
 }

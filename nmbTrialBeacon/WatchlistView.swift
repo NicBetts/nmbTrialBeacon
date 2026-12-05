@@ -165,12 +165,14 @@ struct WatchlistView: View {
     }
 
     private func delete(_ offsets: IndexSet) {
+        let removing = offsets.contains { $0 < visibleItems.count }
         withAnimation {
             for index in offsets where index < visibleItems.count {
                 modelContext.delete(visibleItems[index])
             }
             try? modelContext.save()
         }
+        if removing { AppHaptics.notify(.warning) }
     }
 }
 

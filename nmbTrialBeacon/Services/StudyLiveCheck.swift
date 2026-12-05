@@ -2,9 +2,11 @@
 //  StudyLiveCheck.swift
 //  nmbTrialBeacon
 //
-//  Explicit, one-study lookup against ClinicalTrials.gov. Nothing runs until
-//  the person taps. The request sends only the NCT id. The bundled trial stays
-//  on screen if the request fails. Results are kept for this session.
+//  Explicit, one-study lookup against ClinicalTrials.gov. The request sends
+//  only the NCT id. Opening a study asks for the posted date in the background.
+//  The full record is downloaded only when the person taps the badge. Status
+//  and contacts from a manual check stay for this session. A shown update is
+//  kept until the person asks, then saved by the caller.
 //
 //  Schema v15 stores the same contacts in the detail blob. This check remains
 //  the fallback when the file has none, and it is the only way to see whether
@@ -13,7 +15,7 @@
 
 import Foundation
 
-nonisolated struct StudyContact: Hashable, Sendable {
+nonisolated struct StudyContact: Hashable, Codable, Sendable {
     var name: String?
     var role: String?
     var phone: String?
@@ -96,14 +98,52 @@ final class StudyLiveCheck {
     static let shared = StudyLiveCheck()
 
     private(set) var snapshots: [String: StudyLiveSnapshot] = [:]
+    /// Posted day (`yyyy-MM-dd`) from the background date check.
+    private(set) var probedDays: [String: String] = [:]
+    /// Parsed from the last full check. Not shown until the person taps the badge.
+    private(set) var pendingUpdates: [String: StudyFieldUpdate] = [:]
+    /// Shown on the study page. Also restored from disk for this database.
+    private(set) var shownUpdates: [String: StudyFieldUpdate] = [:]
     private(set) var loading: Set<String> = []
     private(set) var errors: [String: String] = [:]
 
     private init() {}
 
     func snapshot(for nctId: String) -> StudyLiveSnapshot? { snapshots[nctId] }
+    func probedDay(for nctId: String) -> String? { probedDays[nctId] }
+    func pendingUpdate(for nctId: String) -> StudyFieldUpdate? { pendingUpdates[nctId] }
+    func shownUpdate(for nctId: String) -> StudyFieldUpdate? { shownUpdates[nctId] }
     func isLoading(_ nctId: String) -> Bool { loading.contains(nctId) }
     func error(for nctId: String) -> String? { errors[nctId] }
+
+    /// Puts a registry record on the study page. Saving it is the caller's job.
+    func present(_ update: StudyFieldUpdate) {
+        shownUpdates[update.nctId] = update
+    }
+
+    /// Date-only check used when a study page opens. Failures stay quiet: the
+    /// bundled record is already on screen. Does not download the study body.
+    func probe(nctId: String) async {
+        guard Self.isNCT(nctId), !loading.contains(nctId) else { return }
+        guard let url = URL(string: "https://clinicaltrials.gov/api/v2/studies/\(nctId)?fields=protocolSection.statusModule") else { return }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(code),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let protocolSection = root["protocolSection"] as? [String: Any],
+                  let status = protocolSection["statusModule"] as? [String: Any],
+                  let day = (status["lastUpdatePostDateStruct"] as? [String: Any])?["date"] as? String,
+                  !day.isEmpty
+            else { return }
+            probedDays[nctId] = day
+        } catch {
+            return
+        }
+    }
 
     func check(nctId: String) async {
         guard Self.isNCT(nctId) else {
@@ -128,11 +168,15 @@ final class StudyLiveCheck {
                     : "ClinicalTrials.gov did not respond (\(code)). The saved record is unchanged."
                 return
             }
-            guard let snapshot = Self.parse(data, nctId: nctId) else {
+            guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let snapshot = Self.parse(root, nctId: nctId) else {
                 errors[nctId] = "The response could not be read. The saved record is unchanged."
                 return
             }
             snapshots[nctId] = snapshot
+            if let update = StudyFieldUpdate.make(from: root, nctId: nctId) {
+                pendingUpdates[nctId] = update
+            }
         } catch {
             errors[nctId] = "Could not reach ClinicalTrials.gov. The saved record is unchanged."
         }
@@ -142,9 +186,8 @@ final class StudyLiveCheck {
         id.range(of: #"^NCT\d{8}$"#, options: .regularExpression) != nil
     }
 
-    private static func parse(_ data: Data, nctId: String) -> StudyLiveSnapshot? {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let protocolSection = root["protocolSection"] as? [String: Any],
+    private static func parse(_ root: [String: Any], nctId: String) -> StudyLiveSnapshot? {
+        guard let protocolSection = root["protocolSection"] as? [String: Any],
               let status = protocolSection["statusModule"] as? [String: Any],
               let overall = status["overallStatus"] as? String,
               !overall.isEmpty

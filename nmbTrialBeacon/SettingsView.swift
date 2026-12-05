@@ -25,6 +25,7 @@ struct SettingsView: View {
     @AppStorage("appearanceMode") private var appearanceMode = "system"
     @AppStorage("dateFormat") private var dateFormat = "system"
     @AppStorage(ConditionDomainIcons.enabledKey) private var conditionDomainIconsEnabled = false
+    @AppStorage(AppHaptics.enabledKey) private var hapticsEnabled = true
 
     @State private var isSyncing = false
     @State private var isUpdatingBiometricToggle = false
@@ -109,9 +110,8 @@ struct SettingsView: View {
     private var personaSection: some View {
         Section {
             Picker("Persona", selection: $homeFocusRaw) {
-                ForEach(HomeFocus.allCases) { focus in
-                    Text(focus.title).tag(focus.rawValue)
-                }
+                Text(HomeFocus.forMe.title).tag(HomeFocus.forMe.rawValue)
+                Text(HomeFocus.research.title).tag(HomeFocus.research.rawValue)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -270,6 +270,9 @@ struct SettingsView: View {
                 Text("US (MM/DD/YYYY)").tag("us")
                 Text("European (DD/MM/YYYY)").tag("european")
                 Text("ISO (YYYY-MM-DD)").tag("iso")
+            }
+            Toggle(isOn: $hapticsEnabled) {
+                Label("Haptics", systemImage: "wave.3.right")
             }
         }
     }

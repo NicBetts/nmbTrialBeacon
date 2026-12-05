@@ -113,8 +113,10 @@ struct HomeView: View {
     @Environment(TrialDataService.self) private var data
     @Environment(AIMatchingService.self) private var ai
     @Environment(LocationService.self) private var location
+    @Environment(NetworkMonitor.self) private var network
     @Environment(\.modelContext) private var modelContext
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
 
     @Query private var userProfiles: [UserProfile]
     @Query(sort: \FavouriteOrganisation.favoritedAt, order: .reverse)
@@ -149,6 +151,8 @@ struct HomeView: View {
     @State private var activity: PulseRecentActivity?
     @State private var momentum: [PulseConditionGrowth] = []
     @State private var momentumPresent = false
+    /// Nil until the split is known. A total of zero hides the button.
+    @State private var changesSplit: ChangeSplit?
 
     private var resolvedProfile: UserProfile? { profile ?? userProfiles.first }
 
@@ -180,14 +184,16 @@ struct HomeView: View {
                         .frame(maxWidth: .infinity, minHeight: 320)
                     }
                 }
-                .padding()
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 16)
             }
             .background(Color(.systemGroupedBackground))
             .environment(\.homeLandscapeLayout, useLandscapeHome)
             .scrollEdgeEffectStyle(.soft, for: .top)
             .scrollEdgeEffectStyle(.soft, for: .bottom)
             .navigationTitle("TrialBeacon")
-            .navigationSubtitle(homeModeLabel)
+            .navigationSubtitle(Text(homeModeLabel))
             .trialNavigationDestinations()
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -222,6 +228,10 @@ struct HomeView: View {
             .task {
                 loadProfile()
                 location.prepare()
+                network.refresh()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { network.refresh() }
             }
             .task(id: homeArticlesToken) {
                 await loadHomeArticles()
@@ -231,6 +241,9 @@ struct HomeView: View {
             }
             .task(id: nearbyToken) {
                 await loadNearby()
+            }
+            .task(id: changesToken, priority: .utility) {
+                await refreshChangesCount()
             }
         }
         // Measure the navigation canvas (window), not ScrollView content height —
@@ -244,6 +257,9 @@ struct HomeView: View {
 
     @ViewBuilder
     private var homeContent: some View {
+        if let changesSplit, changesSplit.total > 0 {
+            changesButton(changesSplit)
+        }
         if isPatientHome {
             let hasConditions = !(resolvedProfile?.conditionsOfInterest.isEmpty ?? true)
             TrialsForMeSection(profile: resolvedProfile, counts: patientCounts, loaded: patientCountsLoaded)
@@ -374,14 +390,129 @@ struct HomeView: View {
 
     private var homeModeLabel: String {
         let name = isPatientHome ? "Patient Mode" : "Researcher Mode"
+        let base: String
         if isPatientHome {
-            guard patientCountsLoaded else { return name }
+            guard patientCountsLoaded else {
+                base = name
+                return offlineMark(base)
+            }
             let matches = patientCounts.reduce(0) { $0 + $1.count }
             let word = matches == 1 ? "trial" : "trials"
-            return "\(name) · \(matches.formatted()) \(word)"
+            base = "\(name) · \(matches.formatted()) \(word)"
+        } else if data.totalTrials > 0 {
+            base = "\(name) · \(data.totalTrials.formatted())"
+        } else {
+            base = name
         }
-        guard data.totalTrials > 0 else { return name }
-        return "\(name) · \(data.totalTrials.formatted())"
+        return offlineMark(base)
+    }
+
+    private func offlineMark(_ label: String) -> String {
+        // Read in the line the navigation bar displays, so a path change
+        // rebuilds the subtitle.
+        let online = network.isOnline
+        return online == false ? "\(label) · Offline" : label
+    }
+
+    private var profileQuery: RegistryProfileQuery {
+        RegistryProfileQuery(
+            conditions: resolvedProfile?.conditionsOfInterest.map(\.name) ?? [],
+            sex: resolvedProfile?.gender,
+            ageRange: resolvedProfile?.ageRange,
+            ageYears: resolvedProfile?.ageYears,
+            studyType: resolvedProfile?.studyTypeInterest,
+            acceptsHealthyVolunteers: resolvedProfile?.wantsHealthyVolunteerStudies == true,
+            country: resolvedProfile?.country
+        )
+    }
+
+    private var changesQuery: RegistryProfileQuery {
+        isPatientHome ? profileQuery : .catalog
+    }
+
+    private var changesCacheKey: String {
+        (isPatientHome ? "patient|" : "research|") + changesQuery.changesIdentity + "|after-snapshot"
+    }
+
+    /// Recounts when the database, the persona, or the patient profile changes.
+    private var changesToken: String {
+        let snapshot = data.stats?.sourceSnapshotDate?.timeIntervalSince1970 ?? 0
+        return "\(Int(snapshot))|\(changesCacheKey)"
+    }
+
+    private func changesButton(_ split: ChangeSplit) -> some View {
+        NavigationLink(value: ChangesRoute(
+            activeOnly: isPatientHome,
+            query: changesQuery,
+            reportedTotal: split.total
+        )) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(ChangeSplit.title(since: data.stats?.sourceSnapshotDate))
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.primary)
+                    Text(split.caption(matchingProfile: isPatientHome))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                Color(.secondarySystemGroupedBackground),
+                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// Shows a saved count, then replaces it when the registry answers.
+    /// A failure leaves the saved count alone. No profile criteria means no button.
+    /// Home cards finish first. This check does not hold the loading screen.
+    private func refreshChangesCount() async {
+        while !homeIsReady {
+            do { try await Task.sleep(for: .milliseconds(50)) }
+            catch { return }
+        }
+        guard !Task.isCancelled else { return }
+        await data.waitUntilReady()
+        loadProfile()
+        let snapshot = data.stats?.sourceSnapshotDate?.timeIntervalSince1970 ?? 0
+        guard snapshot > 0 else { return }
+        let key = changesCacheKey
+        let patient = isPatientHome
+        let query = changesQuery
+        if patient, !query.hasCriteria {
+            changesSplit = nil
+            return
+        }
+        if let saved = ChangesCache.split(key: key, snapshot: snapshot) {
+            changesSplit = saved
+        }
+        guard network.isOnline != false else { return }
+        guard let day = data.stats?.sourceSnapshotDate.map(RegistrySearchProbe.dayAfterSnapshot) else { return }
+        do {
+            let pull = try await ChangesClient.identifiers(query: query, since: day, activeOnly: patient)
+            let known = await data.containedNCTIds(pull.ids)
+            guard !Task.isCancelled, key == changesCacheKey else { return }
+            let split = ChangeSplit(
+                newCount: pull.ids.filter { !known.contains($0) }.count,
+                updatedCount: pull.ids.filter { known.contains($0) }.count,
+                complete: pull.complete
+            )
+            changesSplit = split
+            ChangesCache.saveSplit(split, key: key, snapshot: snapshot)
+        } catch is CancellationError {
+            return
+        } catch {
+            return
+        }
     }
 
     @ViewBuilder
@@ -1117,7 +1248,6 @@ struct DataFreshnessBanner: View {
 
 struct DataStatusSheet: View {
     @Environment(TrialDataService.self) private var data
-    @Environment(SyncService.self) private var sync
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -1231,13 +1361,6 @@ struct DataStatusSheet: View {
                     } else {
                         Text("Capability report unavailable")
                             .foregroundStyle(.secondary)
-                    }
-                }
-                Section("Status") {
-                    Label("Database ready", systemImage: "checkmark.seal.fill")
-                        .foregroundStyle(.green)
-                    if let last = sync.lastSyncDate {
-                        LabeledContent("Last checked", value: last.formatted(date: .abbreviated, time: .shortened))
                     }
                 }
             }

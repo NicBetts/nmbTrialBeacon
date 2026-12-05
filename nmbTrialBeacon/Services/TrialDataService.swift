@@ -433,6 +433,16 @@ final class TrialDataService {
         return text
     }
 
+    /// A study-page update shown earlier for this snapshot. Nil once the database moves on.
+    func cachedStudyUpdate(nctId: String) -> StudyFieldUpdate? {
+        StudyFieldUpdateStore.record(nctId: nctId, snapshot: descriptionSnapshot)
+    }
+
+    /// Keeps a registry record the person chose to show, until the next database.
+    func saveStudyUpdate(_ update: StudyFieldUpdate) {
+        StudyFieldUpdateStore.save(update, snapshot: descriptionSnapshot)
+    }
+
     private var descriptionSnapshot: TimeInterval {
         stats?.sourceSnapshotDate?.timeIntervalSince1970 ?? 0
     }

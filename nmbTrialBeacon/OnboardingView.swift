@@ -289,7 +289,7 @@ struct OnboardingView: View {
             }
             .searchable(text: $query, prompt: "Search conditions")
             .scrollEdgeEffectStyle(.soft, for: .bottom)
-            .sensoryFeedback(.selection, trigger: selected)
+            .appHaptic(.selection, trigger: selected)
 
             GlassEffectContainer(spacing: 10) {
                 VStack(spacing: 10) {

@@ -19,6 +19,11 @@ struct TrialDetailView: View {
     @Environment(\.modelContext) private var modelContext
 
     @State private var detail: TrialDetail?
+    /// Registry fields kept for this visit. Rebuilt only when the person shows an update.
+    @State private var appliedDetail: TrialDetail?
+    /// The NCT id is not in this copy. The page is the one downloaded study.
+    @State private var registryOnly = false
+    @State private var registryError: String?
     @State private var heldDescription: String?
     @State private var heldDescriptionLoading = false
     @State private var heldDescriptionError: String?
@@ -79,8 +84,28 @@ struct TrialDetailView: View {
         return sections
     }
 
+    /// Bundled row, or the registry fields after the person asks to show them.
+    private var presentedDetail: TrialDetail? {
+        appliedDetail ?? detail
+    }
+
+    /// A finished date check wins over a record left in memory from an earlier visit.
+    private var freshness: StudyFreshness {
+        guard let detail else { return .none }
+        let saved = StudyFieldUpdate.utcDay(detail.summary.lastUpdatePostDate)
+        let shown = live.shownUpdate(for: nctId)?.lastUpdateDay
+        let registry = live.probedDay(for: nctId) ?? live.pendingUpdate(for: nctId)?.lastUpdateDay
+        if let registry, registry > saved, registry > (shown ?? "") {
+            return .pull
+        }
+        if let shown, shown > saved {
+            return .showing
+        }
+        return .none
+    }
+
     private var storedDescription: String? {
-        let text = detail?.detailedDescription?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let text = presentedDetail?.detailedDescription?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return text.isEmpty ? nil : text
     }
 
@@ -175,11 +200,18 @@ struct TrialDetailView: View {
     private var content: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if let detail {
-                    TrialHeaderCard(detail: detail)
+                if let bundled = detail, let detail = presentedDetail {
+                    TrialHeaderCard(
+                        detail: detail,
+                        freshness: freshness,
+                        pullingUpdate: live.isLoading(nctId),
+                        absentFromCopy: registryOnly
+                    ) {
+                        Task { await pullRegistryUpdate() }
+                    }
                         .trialSection(.overview, visible: $visibleSections)
                     if leadsWithPatientActions {
-                        patientActionCards(detail)
+                        patientActionCards(bundled)
                         ProfileComparisonCard(detail: detail, profile: profiles.first)
                             .trialSection(.profile, visible: $visibleSections)
                     }
@@ -226,7 +258,7 @@ struct TrialDetailView: View {
                     }
                     if !detail.locations.isEmpty {
                         if !leadsWithPatientActions {
-                            patientActionCards(detail)
+                            patientActionCards(bundled)
                         }
                         LocationsCard(
                             locations: detail.locations,
@@ -238,7 +270,7 @@ struct TrialDetailView: View {
                         )
                         .trialSection(.locations, visible: $visibleSections)
                     } else if !leadsWithPatientActions {
-                        patientActionCards(detail)
+                        patientActionCards(bundled)
                     }
                     if detail.locations.isEmpty, standaloneContactVisible(detail) {
                         SectionCard(title: "Contact study team", icon: "person.crop.circle") {
@@ -265,6 +297,11 @@ struct TrialDetailView: View {
                 } else if isLoading {
                     LoadingStateView(title: "Loading trial…")
                         .frame(minHeight: 300)
+                } else if let registryError {
+                    EmptyResultsView(icon: "wifi.exclamationmark",
+                                     title: "Study not in this copy",
+                                     message: registryError)
+                        .frame(minHeight: 300)
                 } else {
                     EmptyResultsView(icon: "questionmark.folder",
                                      title: "Trial not found",
@@ -289,8 +326,8 @@ struct TrialDetailView: View {
                 revealRail()
             }
         }
-        .sensoryFeedback(.success, trigger: isWatched) { _, watched in watched }
-        .sensoryFeedback(.impact(weight: .light), trigger: isWatched) { _, watched in !watched }
+        .appHaptic(.success, trigger: isWatched) { _, watched in watched }
+        .appHaptic(.impact(weight: .light), trigger: isWatched) { _, watched in !watched }
         .navigationTitle(nctId)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -349,21 +386,31 @@ struct TrialDetailView: View {
         .task(id: nctId) {
             loadWatchlistItem()
             isLoading = true
+            registryOnly = false
+            registryError = nil
             publications = []
             fdaIngredients = []
             heldDescription = data.cachedHeldDescription(nctId: nctId)
             heldDescriptionError = nil
             heldDescriptionLoading = false
+            appliedDetail = nil
+            await data.waitUntilReady()
             let loaded = await data.detail(nctId: nctId)
-            detail = loaded
-            isLoading = false
             if let loaded {
-                selectedLocationIndex = loaded.locations.firstIndex {
-                    ($0.status ?? "").uppercased() == "RECRUITING"
-                } ?? 0
+                detail = loaded
+                if let saved = data.cachedStudyUpdate(nctId: nctId),
+                   saved.isNewer(than: loaded.summary.lastUpdatePostDate) {
+                    live.present(saved)
+                    appliedDetail = loaded.applying(saved)
+                }
+                isLoading = false
+                selectFirstRecruitingLocation()
+                async let enrichment: Void = loadV13Enrichment(trialId: loaded.summary.trialId)
+                async let dateCheck: Void = live.probe(nctId: nctId)
+                _ = await (enrichment, dateCheck)
+                return
             }
-            guard let loaded else { return }
-            await loadV13Enrichment(trialId: loaded.summary.trialId)
+            await loadRegistryOnlyStudy()
         }
     }
 
@@ -389,21 +436,29 @@ struct TrialDetailView: View {
     }
 
     private var shareTitle: String {
-        detail?.summary.briefTitle ?? preloadedSummary?.briefTitle ?? nctId
+        presentedDetail?.summary.briefTitle ?? preloadedSummary?.briefTitle ?? nctId
     }
 
     private var shareText: String {
+        let shown = presentedDetail
+        let showingUpdate = live.shownUpdate(for: nctId)?.isNewer(than: detail?.summary.lastUpdatePostDate ?? .distantPast) == true
         var lines: [String] = []
-        if let detail {
-            lines.append(SuitabilityCompare.shareSentence(profile: profiles.first, detail: detail))
+        if let shown {
+            lines.append(SuitabilityCompare.shareSentence(profile: profiles.first, detail: shown))
             lines.append("")
         }
         lines.append(contentsOf: [shareTitle, "NCT ID: \(nctId)"])
-        if let phase = detail?.summary.phaseDisplay, !phase.isEmpty {
+        if let phase = shown?.summary.phaseDisplay, !phase.isEmpty {
             lines.append("Phase: \(phase)")
         }
-        if let status = detail?.summary.statusDisplay, !status.isEmpty {
-            lines.append("Status in this copy of TrialBeacon: \(status)")
+        if let status = shown?.summary.statusDisplay, !status.isEmpty {
+            if registryOnly {
+                lines.append("Status loaded from ClinicalTrials.gov: \(status). This study is not in this copy. Search still uses this copy.")
+            } else {
+                lines.append(showingUpdate
+                             ? "Status loaded from ClinicalTrials.gov: \(status). Search still uses this copy."
+                             : "Status in this copy of TrialBeacon: \(status)")
+            }
         }
         if let site = selectedLocation {
             let place = [site.facilityName, site.city, site.country]
@@ -425,8 +480,84 @@ struct TrialDetailView: View {
     }
 
     private var selectedLocation: TrialLocationInfo? {
-        guard let locations = detail?.locations, !locations.isEmpty else { return nil }
+        guard let locations = presentedDetail?.locations, !locations.isEmpty else { return nil }
         return locations[min(selectedLocationIndex, locations.count - 1)]
+    }
+
+    /// Badge action. Uses a record already downloaded by Check current status
+    /// when that record is the one the date check found. Otherwise downloads it.
+    private func pullRegistryUpdate() async {
+        guard let bundled = detail else { return }
+        let probed = live.probedDay(for: nctId)
+        let pendingCovers = live.pendingUpdate(for: nctId).map { update in
+            update.isNewer(than: bundled.summary.lastUpdatePostDate)
+                && (probed.map { update.lastUpdateDay >= $0 } ?? true)
+        } ?? false
+        if !pendingCovers {
+            await live.check(nctId: nctId)
+            if live.error(for: nctId) != nil {
+                AppHaptics.notify(.error)
+                return
+            }
+        }
+        showRegistryUpdate()
+        if live.shownUpdate(for: nctId) != nil {
+            AppHaptics.notify(.success)
+        }
+    }
+
+    private func selectFirstRecruitingLocation() {
+        if let locations = presentedDetail?.locations, !locations.isEmpty {
+            selectedLocationIndex = locations.firstIndex {
+                ($0.status ?? "").uppercased() == "RECRUITING"
+            } ?? 0
+        }
+    }
+
+    /// A study the file does not contain. A saved download is shown immediately.
+    /// Otherwise this asks for that one record and keeps it until the next database.
+    private func loadRegistryOnlyStudy() async {
+        registryOnly = true
+        if let saved = data.cachedStudyUpdate(nctId: nctId) {
+            detail = saved.makeDetail()
+            isLoading = false
+            selectFirstRecruitingLocation()
+            await live.probe(nctId: nctId)
+            return
+        }
+        if networkUnavailable {
+            isLoading = false
+            registryError = "This study isn't in this copy. Connect to load it from ClinicalTrials.gov."
+            return
+        }
+        do {
+            let update = try await StudyFieldUpdate.fetch(nctId: nctId)
+            guard !Task.isCancelled else { return }
+            data.saveStudyUpdate(update)
+            detail = update.makeDetail()
+            selectFirstRecruitingLocation()
+        } catch is CancellationError {
+            return
+        } catch {
+            registryError = error.localizedDescription
+        }
+        isLoading = false
+    }
+
+    private var networkUnavailable: Bool {
+        NetworkMonitor.shared.isOnline == false
+    }
+
+    private func showRegistryUpdate() {
+        guard let bundled = detail, let update = live.pendingUpdate(for: nctId) else { return }
+        live.present(update)
+        data.saveStudyUpdate(update)
+        appliedDetail = bundled.applying(update)
+        if let locations = presentedDetail?.locations, !locations.isEmpty {
+            selectedLocationIndex = locations.firstIndex {
+                ($0.status ?? "").uppercased() == "RECRUITING"
+            } ?? 0
+        }
     }
 
     @ViewBuilder
@@ -434,10 +565,12 @@ struct TrialDetailView: View {
         RecruitmentStatusCard(
             detail: detail,
             snapshotDate: data.stats?.sourceSnapshotDate,
-            live: live
-        ) {
-            Task { await live.check(nctId: detail.nctId) }
-        }
+            live: live,
+            savedCaption: registryOnly ? "ClinicalTrials.gov" : "Saved in this app",
+            onCheck: {
+                Task { await live.check(nctId: detail.nctId) }
+            }
+        )
     }
 
     // MARK: - Watchlist / notes
@@ -463,6 +596,12 @@ struct TrialDetailView: View {
 
     private func saveNotes(_ notes: String) {
         let trimmed = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hadNotes = !(watchlistItem?.notes ?? "").isEmpty
+        if trimmed.isEmpty {
+            if hadNotes { AppHaptics.notify(.warning) }
+        } else {
+            AppHaptics.notify(.success)
+        }
         if let item = watchlistItem {
             item.notes = trimmed.isEmpty ? nil : trimmed
         } else {
@@ -622,7 +761,7 @@ private struct SectionJumpRail: View {
         }
         .animation(.smooth(duration: 0.2), value: active)
         .animation(.smooth(duration: 0.2), value: announced)
-        .sensoryFeedback(.selection, trigger: announced)
+        .appHaptic(.selection, trigger: announced)
     }
 
     private func announce(_ section: TrialSection) {
@@ -790,8 +929,21 @@ private struct PlainLanguageCard: View {
 
 // MARK: - Cards
 
+private enum StudyFreshness {
+    case none
+    /// Registry posted date is later. The badge downloads the record.
+    case pull
+    case showing
+}
+
 private struct TrialHeaderCard: View {
     let detail: TrialDetail
+    var freshness: StudyFreshness = .none
+    var pullingUpdate = false
+    var absentFromCopy = false
+    var onPullUpdate: () -> Void = {}
+
+    @State private var nctCopied = false
 
     /// Unique countries from sites, primary first, so a US-led multi-site study
     /// doesn't bury the lead behind alphabet soup.
@@ -820,6 +972,8 @@ private struct TrialHeaderCard: View {
                 .font(.title2.bold())
                 .multilineTextAlignment(.leading)
 
+            nctNumber
+
             if let official = detail.officialTitle, official != detail.summary.briefTitle {
                 Text(official).font(.subheadline).foregroundStyle(.secondary)
             }
@@ -836,6 +990,46 @@ private struct TrialHeaderCard: View {
                 }
             }
 
+            if absentFromCopy, freshness == .none {
+                Text("Not in the local database")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.blue.opacity(0.12), in: Capsule())
+                    .foregroundStyle(.blue)
+            }
+            switch freshness {
+            case .pull:
+                Button(action: onPullUpdate) {
+                    HStack(spacing: 6) {
+                        if pullingUpdate {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.down.circle")
+                        }
+                        Text("Updated online")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.blue.opacity(0.12), in: Capsule())
+                    .foregroundStyle(.blue)
+                }
+                .buttonStyle(.plain)
+                .disabled(pullingUpdate)
+                .accessibilityHint("Loads the newer ClinicalTrials.gov record onto this page")
+            case .showing:
+                Text("Showing the online record")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.blue.opacity(0.12), in: Capsule())
+                    .foregroundStyle(.blue)
+            case .none:
+                EmptyView()
+            }
+
             if let reason = detail.whyStopped, !reason.isEmpty {
                 Label {
                     Text(reason).font(.footnote)
@@ -849,6 +1043,33 @@ private struct TrialHeaderCard: View {
             }
         }
         .cardStyle()
+    }
+
+    /// Listed under the title. A long press copies it.
+    private var nctNumber: some View {
+        HStack(spacing: 6) {
+            Text(nctCopied ? "Copied" : detail.summary.nctId)
+                .font(.callout.monospaced().weight(.medium))
+                .foregroundStyle(nctCopied ? Color.blue : Color.secondary)
+            if nctCopied {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.callout)
+                    .foregroundStyle(.blue)
+            }
+        }
+        .contentShape(.rect)
+        .onLongPressGesture(minimumDuration: 0.45) {
+            AppHaptics.copyToPasteboard(detail.summary.nctId)
+            nctCopied = true
+        }
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(detail.summary.nctId)
+        .accessibilityHint("Long press to copy")
+        .task(id: nctCopied) {
+            guard nctCopied else { return }
+            try? await Task.sleep(for: .seconds(1.2))
+            nctCopied = false
+        }
     }
 
     private var countryFlags: some View {
@@ -949,8 +1170,10 @@ private struct ProfileComparisonCard: View {
             Button("Edit profile") {
                 AppRouter.shared.openProfileSetup()
             }
-            .font(.callout.weight(.semibold))
+            .font(.subheadline.weight(.semibold))
             .buttonStyle(.plain)
+            .foregroundStyle(.blue)
+            .padding(.top, 4)
         }
     }
 }
@@ -1564,12 +1787,14 @@ private struct LocationsCard: View {
     var nctId: String
     var studyTitle: String
 
-    /// A multi-site trial can list thousands of facilities, and this card sits
-    /// in a plain (non-lazy) ScrollView — so the card previews a handful and
-    /// pushes the rest into a lazy List.
+    /// The card starts with a short list. View all reveals the rest here.
     private static let previewLimit = 8
 
-    private var preview: [TrialLocationInfo] { Array(locations.prefix(Self.previewLimit)) }
+    @State private var showingAll = false
+
+    private var shownLocations: [TrialLocationInfo] {
+        showingAll ? locations : Array(locations.prefix(Self.previewLimit))
+    }
     private var countries: Int { Set(locations.compactMap(\.country)).count }
 
     private var selected: TrialLocationInfo? {
@@ -1587,7 +1812,7 @@ private struct LocationsCard: View {
 
             LocationsMap(selected: selected, all: locations)
 
-            ForEach(Array(preview.enumerated()), id: \.element.id) { index, loc in
+            ForEach(Array(shownLocations.enumerated()), id: \.element.id) { index, loc in
                 Button {
                     withAnimation(.smooth(duration: 0.25)) { selectedIndex = index }
                 } label: {
@@ -1597,12 +1822,16 @@ private struct LocationsCard: View {
             }
 
             if locations.count > Self.previewLimit {
-                NavigationLink {
-                    AllLocationsView(locations: locations)
+                Button {
+                    withAnimation(.smooth(duration: 0.25)) { showingAll.toggle() }
                 } label: {
-                    Label("View all \(locations.count.formatted()) sites", systemImage: "list.bullet")
-                        .font(.callout.weight(.medium))
+                    Label(
+                        showingAll ? "Show fewer sites" : "View all \(locations.count.formatted()) sites",
+                        systemImage: showingAll ? "chevron.up" : "list.bullet"
+                    )
+                    .font(.callout.weight(.medium))
                 }
+                .buttonStyle(.plain)
                 .padding(.top, 4)
             }
 
@@ -1768,14 +1997,27 @@ private struct RecruitmentStatusCard: View {
     let detail: TrialDetail
     let snapshotDate: Date?
     let live: StudyLiveCheck
+    var savedCaption = "Saved in this app"
     let onCheck: () -> Void
 
     private var snapshot: StudyLiveSnapshot? { live.snapshot(for: detail.nctId) }
 
+    private var newerPending: StudyFieldUpdate? {
+        guard let update = live.pendingUpdate(for: detail.nctId),
+              update.isNewer(than: detail.summary.lastUpdatePostDate) else { return nil }
+        return update
+    }
+
+    private var shownNewer: StudyFieldUpdate? {
+        guard let update = live.shownUpdate(for: detail.nctId),
+              update.isNewer(than: detail.summary.lastUpdatePostDate) else { return nil }
+        return update
+    }
+
     var body: some View {
         SectionCard(title: "Recruitment status", icon: "waveform.path.ecg") {
             HStack(alignment: .firstTextBaseline) {
-                Text("Saved in this app")
+                Text(savedCaption)
                     .font(.subheadline)
                 Spacer(minLength: 8)
                 StatusBadge(status: detail.summary.statusDisplay)
@@ -1788,6 +2030,7 @@ private struct RecruitmentStatusCard: View {
             if let snapshot {
                 liveResult(snapshot)
             }
+            updateOffer
             if let message = live.error(for: detail.nctId) {
                 Text(message)
                     .font(.caption)
@@ -1837,6 +2080,29 @@ private struct RecruitmentStatusCard: View {
             Text("Record updated on ClinicalTrials.gov: \(updated).")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var updateOffer: some View {
+        if let newer = newerPending {
+            let showing = shownNewer?.lastUpdateDay == newer.lastUpdateDay
+            if showing {
+                Text("The page is showing this ClinicalTrials.gov record posted \(newer.lastUpdateDisplay ?? newer.lastUpdateDay). Search still uses the local database. Publications, results, interventions, sponsors, and FDA links are unchanged.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("ClinicalTrials.gov posted this study on \(newer.lastUpdateDisplay ?? newer.lastUpdateDay), after the local database. Tap Updated online to show it here.")
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } else if snapshot == nil, let shown = shownNewer {
+            Text("Showing the ClinicalTrials.gov record posted \(shown.lastUpdateDisplay ?? shown.lastUpdateDay). Search still uses the local database. Publications, results, interventions, sponsors, and FDA links are unchanged.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -1955,28 +2221,6 @@ private struct LocationsMap: View {
         guard let coordinate else { return false }
         // Reject missing / Null Island garbage that pulls the camera to Africa.
         return abs(coordinate.latitude) > 0.01 || abs(coordinate.longitude) > 0.01
-    }
-}
-
-private struct AllLocationsView: View {
-    let locations: [TrialLocationInfo]
-
-    private var grouped: [(country: String, items: [TrialLocationInfo])] {
-        Dictionary(grouping: locations) { $0.country ?? "Unknown" }
-            .map { ($0.key, $0.value) }
-            .sorted { $0.country < $1.country }
-    }
-
-    var body: some View {
-        List {
-            ForEach(grouped, id: \.country) { group in
-                Section("\(group.country) \(CountryFlag.emoji(for: group.country)) · \(group.items.count)") {
-                    ForEach(group.items) { LocationRow(location: $0) }
-                }
-            }
-        }
-        .navigationTitle("Study Locations")
-        .navigationBarTitleDisplayMode(.inline)
     }
 }
 

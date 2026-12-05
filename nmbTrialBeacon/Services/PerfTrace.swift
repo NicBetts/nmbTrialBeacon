@@ -205,7 +205,7 @@ struct TimingSummaryView: View {
                     Button("Done") { dismiss() }
                 }
             }
-            .sensoryFeedback(.success, trigger: copied)
+            .appHaptic(.success, trigger: copied)
             .task(id: copied) {
                 guard copied else { return }
                 try? await Task.sleep(for: .seconds(1.5))

@@ -11,7 +11,7 @@
 import Foundation
 import SwiftUI
 
-nonisolated struct RegistryProfileQuery: Sendable {
+nonisolated struct RegistryProfileQuery: Hashable, Sendable {
     var conditions: [String]
     var sex: String?
     var ageRange: String?
@@ -106,6 +106,81 @@ nonisolated struct RegistryProfileQuery: Sendable {
         components?.queryItems = items
         return components?.url
     }
+
+    /// Count or title page for the changes list. The timing tests keep
+    /// `deltaPageURL`, which downloads complete records.
+    func changesURL(
+        since day: String,
+        activeOnly: Bool,
+        pageToken: String?,
+        pageSize: Int,
+        fields: String,
+        countTotal: Bool
+    ) -> URL? {
+        var items = [
+            URLQueryItem(name: "pageSize", value: String(pageSize)),
+            URLQueryItem(name: "fields", value: fields),
+        ]
+        if let pageToken {
+            items.append(URLQueryItem(name: "pageToken", value: pageToken))
+        } else if countTotal {
+            items.append(URLQueryItem(name: "countTotal", value: "true"))
+        }
+        if activeOnly {
+            items.append(URLQueryItem(
+                name: "filter.overallStatus",
+                value: "RECRUITING,NOT_YET_RECRUITING,ENROLLING_BY_INVITATION,ACTIVE_NOT_RECRUITING"
+            ))
+        }
+        if !conditions.isEmpty {
+            let expression = conditions.map(Self.quote).joined(separator: " OR ")
+            items.append(URLQueryItem(name: "query.cond", value: expression))
+        }
+        var advanced = ["AREA[LastUpdatePostDate]RANGE[\(day),MAX]"]
+        if let sex = normalizedSex {
+            advanced.append("AREA[Sex](\(sex) OR ALL)")
+        }
+        if let age = normalizedAge {
+            advanced.append("AREA[StdAge]\(age)")
+        }
+        if let study = normalizedStudyType {
+            advanced.append("AREA[StudyType]\(study)")
+        }
+        if acceptsHealthyVolunteers {
+            advanced.append("AREA[HealthyVolunteers]YES")
+        }
+        if let country = normalizedCountry {
+            advanced.append("AREA[LocationCountry]\(Self.quote(country))")
+        }
+        items.append(URLQueryItem(name: "filter.advanced", value: advanced.joined(separator: " AND ")))
+        var components = URLComponents(string: "https://clinicaltrials.gov/api/v2/studies")
+        components?.queryItems = items
+        return components?.url
+    }
+
+    /// Stable across launches. Researcher and Patient keys stay distinct even
+    /// when the profile fields are empty.
+    var changesIdentity: String {
+        [
+            conditions.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.sorted().joined(separator: "\u{1f}"),
+            normalizedSex ?? "",
+            ageYears.map(String.init) ?? "",
+            normalizedAge ?? "",
+            normalizedStudyType ?? "",
+            acceptsHealthyVolunteers ? "1" : "0",
+            normalizedCountry ?? ""
+        ].joined(separator: "\u{1e}")
+    }
+
+    static let catalog = RegistryProfileQuery(
+        conditions: [],
+        sex: nil,
+        ageRange: nil,
+        ageYears: nil,
+        studyType: nil,
+        acceptsHealthyVolunteers: false,
+        country: nil
+    )
 
     private var normalizedSex: String? {
         let value = sex?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
@@ -348,6 +423,14 @@ enum RegistrySearchProbe {
         formatter.locale = Locale(identifier: "en_US_POSIX")
         return formatter.string(from: date)
     }
+
+    /// The first day that is not already inside the installed snapshot.
+    static func dayAfterSnapshot(_ date: Date) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let next = calendar.date(byAdding: .day, value: 1, to: date) ?? date
+        return registryDay(from: next)
+    }
 }
 
 private enum ProbeError: LocalizedError {
@@ -379,6 +462,7 @@ struct RegistrySearchProbeSection: View {
     @State private var researcherError: String?
     @State private var recordError: String?
     @State private var task: Task<Void, Never>?
+    @State private var expanded = false
 
     private var query: RegistryProfileQuery {
         RegistryProfileQuery(
@@ -407,9 +491,25 @@ struct RegistrySearchProbeSection: View {
         VStack(alignment: .leading, spacing: 14) {
             Divider()
                 .padding(.vertical, 6)
-            Text(developerTestingTitle)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+            Button {
+                withAnimation(.smooth(duration: 0.2)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    Text(developerTestingTitle)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 8)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(developerTestingTitle)
+            .accessibilityHint(expanded ? "Hides the tests" : "Shows the tests")
+            if expanded {
             Text("Changes since this copy")
                 .font(.title2.bold())
             Text("Each test downloads the complete study record and reads every field. The time includes that read. Patient and Researcher then check which of those studies are already in this copy.")
@@ -443,6 +543,7 @@ struct RegistrySearchProbeSection: View {
                 error: researcherError
             )
             recordBlock
+            }
         }
         .onDisappear { task?.cancel() }
     }
