@@ -12,15 +12,13 @@ nmbTrialBeacon/nmbTrialBeacon/trialbeacon.sqlite
 ### Important details
 
 - **Exact file name:** `trialbeacon.sqlite`
-- Prefer **schema version 14** (`IOS_CHANGES_schema_v14.md`): site publication
-  counters + `popular_condition` / `lookup_intervention` / `popular_intervention`
-  on top of v13 publications + Drugs@FDA.
-- **Supported range only:** schema **v13 and v14**.
-  - Client: `TrialStore.minimumSchemaVersion = 13`,
-    `supportedSchemaVersion = 14`.
-  - Older than 13 or newer than 14 is **refused** at open.
-- Per-version deltas: `IOS_CHANGES_schema_v10.md` … `v14.md`.
-  Core contract + evolution note: `TRIALBEACON_DATABASE.md`.
+- Prefer **schema version 17** (`IOS_CHANGES_schema_v17.md`): held-back
+  eligibility criteria, on top of v16 held-back detailed descriptions.
+- **Supported range only:** schema **v16 and v17**.
+  - Client: `TrialStore.minimumSchemaVersion = 16`,
+    `supportedSchemaVersion = 17`.
+  - Older than 16 or newer than 17 is **refused** at open.
+- Per-version deltas: `IOS_CHANGES_schema_v16.md` and `IOS_CHANGES_schema_v17.md`.
 - Condition counts / filter-menu entries can shift across label-merge eras —
   do not assert exact counts from an older snapshot against a newer file.
 

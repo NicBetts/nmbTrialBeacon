@@ -433,6 +433,22 @@ final class TrialDataService {
         return text
     }
 
+    /// Criteria fetched earlier for this snapshot. Nil when the file has moved on.
+    func cachedHeldCriteria(nctId: String) -> String? {
+        HeldCriteriaStore.text(nctId: nctId, snapshot: descriptionSnapshot)
+    }
+
+    /// User-asked fetch. Does not run as part of opening the study.
+    func fetchHeldCriteria(nctId: String) async throws -> String {
+        let config = await store.eligibilityFetchConfig()
+        let template = config.template?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let path = config.path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !template.isEmpty, !path.isEmpty else { throw HeldCriteriaError.unavailable }
+        let text = try await HeldCriteriaFetch.load(nctId: nctId, template: template, path: path)
+        HeldCriteriaStore.save(nctId: nctId, text: text, snapshot: descriptionSnapshot)
+        return text
+    }
+
     /// A study-page update shown earlier for this snapshot. Nil once the database moves on.
     func cachedStudyUpdate(nctId: String) -> StudyFieldUpdate? {
         StudyFieldUpdateStore.record(nctId: nctId, snapshot: descriptionSnapshot)

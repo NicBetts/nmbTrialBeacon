@@ -195,7 +195,14 @@ struct StudyFieldUpdate: Codable, Sendable {
     }
 
     /// Registry criteria are one block with Inclusion / Exclusion headings.
-    private nonisolated static func splitCriteria(_ text: String?) -> (inclusion: String?, exclusion: String?, raw: String?) {
+    nonisolated static func criteriaText(_ info: TrialEligibilityInfo) -> String {
+        [info.inclusion, info.exclusion, info.rawText]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+    }
+
+    nonisolated static func splitCriteria(_ text: String?) -> (inclusion: String?, exclusion: String?, raw: String?) {
         guard let text, !text.isEmpty else { return (nil, nil, nil) }
         var mode = ""
         var inclusion: [String] = []
@@ -328,6 +335,7 @@ extension TrialDetail {
             briefSummary: update.briefSummary ?? briefSummary,
             detailedDescription: update.detailedDescription ?? detailedDescription,
             detailedDescriptionHeldBack: update.detailedDescription == nil ? detailedDescriptionHeldBack : false,
+            eligibilityCriteriaHeldBack: StudyFieldUpdate.criteriaText(update.eligibility).isEmpty ? eligibilityCriteriaHeldBack : false,
             startDateDisplay: update.startDateDisplay ?? startDateDisplay,
             completionDateDisplay: update.completionDateDisplay ?? completionDateDisplay,
             firstPostedDateDisplay: update.firstPostedDisplay ?? firstPostedDateDisplay,
@@ -417,6 +425,7 @@ extension StudyFieldUpdate {
             briefSummary: briefSummary,
             detailedDescription: detailedDescription,
             detailedDescriptionHeldBack: false,
+            eligibilityCriteriaHeldBack: false,
             startDateDisplay: startDateDisplay,
             completionDateDisplay: completionDateDisplay,
             firstPostedDateDisplay: firstPostedDisplay,

@@ -27,6 +27,9 @@ struct TrialDetailView: View {
     @State private var heldDescription: String?
     @State private var heldDescriptionLoading = false
     @State private var heldDescriptionError: String?
+    @State private var heldCriteria: String?
+    @State private var heldCriteriaLoading = false
+    @State private var heldCriteriaError: String?
     @State private var isLoading = true
     @State private var watchlistItem: WatchlistItem?
     @State private var showingNotes = false
@@ -160,6 +163,18 @@ struct TrialDetailView: View {
         }
     }
 
+    private func loadHeldCriteria() async {
+        guard !heldCriteriaLoading else { return }
+        heldCriteriaLoading = true
+        heldCriteriaError = nil
+        defer { heldCriteriaLoading = false }
+        do {
+            heldCriteria = try await data.fetchHeldCriteria(nctId: nctId)
+        } catch {
+            heldCriteriaError = error.localizedDescription
+        }
+    }
+
     private var activeSection: TrialSection? {
         availableSections.first { visibleSections.contains($0) }
     }
@@ -221,7 +236,14 @@ struct TrialDetailView: View {
                     }
                     StudyInformationCard(detail: detail)
                         .trialSection(.study, visible: $visibleSections)
-                    EligibilityCard(detail: detail)
+                    EligibilityCard(
+                        detail: detail,
+                        heldCriteria: heldCriteria,
+                        loading: heldCriteriaLoading,
+                        error: heldCriteriaError
+                    ) {
+                        Task { await loadHeldCriteria() }
+                    }
                         .trialSection(.eligibility, visible: $visibleSections)
                     if !detail.conditions.isEmpty {
                         ConditionsCard(conditions: detail.conditions)
@@ -393,6 +415,9 @@ struct TrialDetailView: View {
             heldDescription = data.cachedHeldDescription(nctId: nctId)
             heldDescriptionError = nil
             heldDescriptionLoading = false
+            heldCriteria = data.cachedHeldCriteria(nctId: nctId)
+            heldCriteriaError = nil
+            heldCriteriaLoading = false
             appliedDetail = nil
             await data.waitUntilReady()
             let loaded = await data.detail(nctId: nctId)
@@ -1180,6 +1205,10 @@ private struct ProfileComparisonCard: View {
 
 private struct EligibilityCard: View {
     let detail: TrialDetail
+    var heldCriteria: String?
+    var loading = false
+    var error: String?
+    var onLoad: () -> Void = {}
 
     var body: some View {
         SectionCard(title: "Eligibility", icon: "checkmark.circle") {
@@ -1211,17 +1240,55 @@ private struct EligibilityCard: View {
                 if let sampling = e.samplingMethod, !sampling.isEmpty {
                     DetailRow(label: "Sampling method", value: sampling.replacingOccurrences(of: "_", with: " ").capitalized)
                 }
-                if let inclusion = e.inclusion, !inclusion.isEmpty {
-                    CriteriaBlock(title: "Inclusion Criteria", text: inclusion, color: .green)
-                }
-                if let exclusion = e.exclusion, !exclusion.isEmpty {
-                    CriteriaBlock(title: "Exclusion Criteria", text: exclusion, color: .red)
-                }
-                if (e.inclusion ?? "").isEmpty, (e.exclusion ?? "").isEmpty, let raw = e.rawText, !raw.isEmpty {
-                    Text(raw).font(.callout).foregroundStyle(.secondary)
-                        .padding(.top, 4)
+            }
+            criteriaBody
+        }
+    }
+
+    @ViewBuilder
+    private var criteriaBody: some View {
+        if let e = detail.eligibility, !StudyFieldUpdate.criteriaText(e).isEmpty {
+            criteriaBlocks((e.inclusion, e.exclusion, e.rawText))
+        } else if let heldCriteria, !heldCriteria.isEmpty {
+            criteriaBlocks(StudyFieldUpdate.splitCriteria(heldCriteria))
+        } else if detail.eligibilityCriteriaHeldBack {
+            Text("The eligibility criteria aren’t in this copy. Load them from ClinicalTrials.gov.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button {
+                onLoad()
+            } label: {
+                if loading {
+                    ProgressView()
+                        .frame(maxWidth: .infinity)
+                } else {
+                    Text("Load criteria")
+                        .frame(maxWidth: .infinity)
                 }
             }
+            .buttonStyle(.bordered)
+            .disabled(loading)
+            if let error {
+                Text(error)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func criteriaBlocks(_ parts: (inclusion: String?, exclusion: String?, raw: String?)) -> some View {
+        if let inclusion = parts.inclusion, !inclusion.isEmpty {
+            CriteriaBlock(title: "Inclusion Criteria", text: inclusion, color: .green)
+        }
+        if let exclusion = parts.exclusion, !exclusion.isEmpty {
+            CriteriaBlock(title: "Exclusion Criteria", text: exclusion, color: .red)
+        }
+        if (parts.inclusion ?? "").isEmpty, (parts.exclusion ?? "").isEmpty, let raw = parts.raw, !raw.isEmpty {
+            Text(raw).font(.callout).foregroundStyle(.secondary)
+                .padding(.top, 4)
         }
     }
 

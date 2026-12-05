@@ -52,11 +52,10 @@ actor TrialStore {
     private static let expectedApplicationID: Int64 = 0x5442_4541
     /// Inclusive schema range this client opens.
     /// Refuse newer (decoder/file mismatch) and older than the floor (unsupported paths).
-    /// v15 = phone and email inside `detail_z` only (`c`, and location index 8).
     /// v16 = held-back detailed descriptions, and compressed publication text.
-    /// See `IOS_CHANGES_schema_v16.md`.
-    static let minimumSchemaVersion: Int64 = 15
-    static let supportedSchemaVersion: Int64 = 16
+    /// v17 = held-back eligibility criteria. See `IOS_CHANGES_schema_v17.md`.
+    static let minimumSchemaVersion: Int64 = 16
+    static let supportedSchemaVersion: Int64 = 17
 
     private var db: OpaquePointer?
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -143,9 +142,14 @@ actor TrialStore {
     private var usesCompressedPublicationText = false
     /// Schema v16: `trial.detailed_description_external`.
     private var hasDetailedDescriptionExternal = false
-    /// Schema v16 fetch recipe from `db_metadata`. Empty on v15.
+    /// Schema v16 fetch recipe from `db_metadata`.
     private(set) var detailedDescriptionURLTemplate: String?
     private(set) var detailedDescriptionJSONPath: String?
+    /// Schema v17: `trial.eligibility_external`.
+    private var hasEligibilityExternal = false
+    /// Schema v17 fetch recipe from `db_metadata`. Empty on v16.
+    private(set) var eligibilityURLTemplate: String?
+    private(set) var eligibilityJSONPath: String?
     /// Populated at open for Data Status / console debugging.
     private(set) var capabilityReport: DatabaseCapabilityReport?
     private var databaseFileURL: URL?
@@ -347,6 +351,11 @@ actor TrialStore {
             loadDetailedDescriptionFetch()
             print("ℹ️ [TrialStore] detailed_description_external present (schema v16).")
         }
+        hasEligibilityExternal = columnExists("trial", "eligibility_external")
+        if hasEligibilityExternal {
+            loadEligibilityFetch()
+            print("ℹ️ [TrialStore] eligibility_external present (schema v17).")
+        }
         loadFdaCatalogNorms()
     }
 
@@ -367,6 +376,25 @@ actor TrialStore {
 
     func descriptionFetchConfig() -> (template: String?, path: String?) {
         (detailedDescriptionURLTemplate, detailedDescriptionJSONPath)
+    }
+
+    /// The registry URL and JSON path for criteria this file left out.
+    /// Read once. The study page link is separate and is not this URL.
+    private func loadEligibilityFetch() {
+        guard columnExists("db_metadata", "eligibility_url_template"),
+              columnExists("db_metadata", "eligibility_json_path") else { return }
+        let stmt = prepare("""
+            SELECT eligibility_url_template, eligibility_json_path
+              FROM db_metadata WHERE id = 1
+            """)
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return }
+        eligibilityURLTemplate = text(stmt, 0)
+        eligibilityJSONPath = text(stmt, 1)
+    }
+
+    func eligibilityFetchConfig() -> (template: String?, path: String?) {
+        (eligibilityURLTemplate, eligibilityJSONPath)
     }
 
     /// Ingredient and brand names for “in Drugs@FDA catalog” badges.
@@ -604,7 +632,7 @@ actor TrialStore {
         return result
     }
 
-    /// Schema contract checks. v15–v16 open. Newer files are refused
+    /// Schema contract checks. v16–v17 open. Newer files are refused
     /// (decoder/file mismatch); older files are refused (unsupported paths).
     private func verifyIdentity() throws {
         let appID = pragmaInt("application_id")
@@ -1453,7 +1481,7 @@ actor TrialStore {
                    \(dateAndGenderSQL), std_ages, healthy_volunteers,
                    enrollment_count, why_stopped, lead_sponsor_name,
                    has_results, fda_regulated_drug, has_expanded_access
-                   \(detailColumn)\(externalSQL)
+                   \(detailColumn)\(externalSQL)\(hasEligibilityExternal ? ", eligibility_external" : "")
             FROM trial WHERE nct_id = ? LIMIT 1
             """
         let stmt = prepare(sql, [.text(nctId)])
@@ -1532,6 +1560,8 @@ actor TrialStore {
         let resultsSummary = (hasTrialResults && hasResults) ? trialResults(trialId: s.trialId) : nil
         let detailedDescription = compressedText(stmt, detailedCol, column: "detailed_description_z")
         let descriptionHeldBack = detailedDescriptionHeldBack(stmt, detailBlobCol: detailBlobCol, text: detailedDescription)
+        let eligibilityInfo = eligibility(trialId: s.trialId)
+        let criteriaHeldBack = eligibilityCriteriaHeldBack(stmt, detailBlobCol: detailBlobCol, info: eligibilityInfo)
 
         return TrialDetail(
             summary: s,
@@ -1539,6 +1569,7 @@ actor TrialStore {
             briefSummary: compressedText(stmt, briefCol, column: "brief_summary_z"),
             detailedDescription: detailedDescription,
             detailedDescriptionHeldBack: descriptionHeldBack,
+            eligibilityCriteriaHeldBack: criteriaHeldBack,
             startDateDisplay: startDateDisplay,
             completionDateDisplay: completionDateDisplay,
             firstPostedDateDisplay: firstPostedDateDisplay,
@@ -1561,7 +1592,7 @@ actor TrialStore {
             sponsors: packed.sponsors,
             collaborators: collabs,
             results: resultsSummary,
-            eligibility: eligibility(trialId: s.trialId),
+            eligibility: eligibilityInfo,
             centralContacts: packed.centralContacts
         )
     }
@@ -1574,6 +1605,22 @@ actor TrialStore {
         guard boolValue(stmt, flagCol) else { return false }
         let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty
+    }
+
+    /// Flag 1 and no stored criteria text: the registry has criteria this file left out.
+    /// A stored blob is shown even if the flag is also set. v16 has no flag.
+    private func eligibilityCriteriaHeldBack(
+        _ stmt: OpaquePointer?,
+        detailBlobCol: Int32,
+        info: TrialEligibilityInfo?
+    ) -> Bool {
+        guard hasEligibilityExternal else { return false }
+        var col = detailBlobCol
+        if usesDetailBlob { col += 1 }
+        if hasDetailedDescriptionExternal { col += 1 }
+        guard boolValue(stmt, col) else { return false }
+        let parts = [info?.inclusion, info?.exclusion, info?.rawText]
+        return parts.allSatisfy { ($0 ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
     private func decodeStdAges(_ stmt: OpaquePointer?, _ i: Int32) -> [String] {

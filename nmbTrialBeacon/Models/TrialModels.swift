@@ -168,6 +168,9 @@ struct TrialDetail: Identifiable, Sendable {
     /// Schema v16: the registry has a description and this file left it out.
     /// A stored description is shown even if the flag was also set.
     let detailedDescriptionHeldBack: Bool
+    /// Schema v17: the registry has eligibility criteria and this file left them out.
+    /// Stored criteria are shown even if the flag was also set. v16 has no flag.
+    let eligibilityCriteriaHeldBack: Bool
     /// Formatted from epoch + `date_precision` in UTC (schema v4); legacy files
     /// still supply the old `*_date_display` strings.
     let startDateDisplay: String?
@@ -939,7 +942,7 @@ enum MatchQuality: String, Sendable {
 enum TrialDataError: LocalizedError {
     case databaseNotFound
     case openFailed(String)
-    /// `user_version` outside the client’s supported inclusive range (currently v15–v16).
+    /// `user_version` outside the client’s supported inclusive range (currently v16–v17).
     case unsupportedSchema(found: Int64, minimum: Int64, maximum: Int64)
     case notReady
 
