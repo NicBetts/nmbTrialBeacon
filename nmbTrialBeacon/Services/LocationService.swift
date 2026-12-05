@@ -17,7 +17,15 @@ final class LocationService: NSObject {
 
     /// Default search radius (miles). Mirrored by `@AppStorage("nearbyRadiusMiles")`.
     static let defaultRadiusMiles = 50
-    static let radiusChoicesMiles = [10, 25, 50, 100, 200]
+    /// Stored radius that means no mile cap: recruiting studies anywhere in the country.
+    static let anywhereInCountryMiles = 0
+    static let radiusChoicesMiles = [10, 25, 50, 100, 200, anywhereInCountryMiles]
+
+    static func isAnywhereInCountry(_ miles: Int) -> Bool { miles <= 0 }
+
+    static func radiusLabel(_ miles: Int) -> String {
+        isAnywhereInCountry(miles) ? "Anywhere in the country" : "\(miles) miles"
+    }
 
     private let manager = CLLocationManager()
     private var geocodeTask: Task<Void, Never>?

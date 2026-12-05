@@ -34,6 +34,13 @@ final class UserProfile {
     var ageRange: String?
     var gender: String?
     var country: String?
+    /// Exact age. Patient lists match the study's minimum and maximum age.
+    /// The age group is kept in step with this so older call sites still have a band.
+    var ageYears: Int?
+    /// `INTERVENTIONAL`, `OBSERVATIONAL`, or nil for any study type.
+    var studyTypeInterest: String?
+    /// When true, Patient lists keep studies that accept healthy volunteers.
+    var wantsHealthyVolunteerStudies: Bool?
     /// Preferred city for Discover / Nearby (“near your city”). Nil → device location.
     var preferredCity: String?
     var preferredCityLatitude: Double?
@@ -65,6 +72,48 @@ final class UserProfile {
             countryHint: country
         )
     }
+
+    static func ageBand(for years: Int) -> String {
+        switch years {
+        case ..<18: return "CHILD"
+        case 65...: return "OLDER_ADULT"
+        default: return "ADULT"
+        }
+    }
+
+    var ageBandLabel: String? {
+        switch ageRange {
+        case "CHILD": return "Child (0–17)"
+        case "ADULT": return "Adult (18–64)"
+        case "OLDER_ADULT": return "Older adult (65+)"
+        default: return nil
+        }
+    }
+
+    /// Active studies matching the saved patient details.
+    /// Female or Male also includes studies listed as all sexes.
+    /// A saved age in years uses the study's minimum and maximum, not only the age group.
+    func patientListFilter() -> TrialFilter {
+        var filter = TrialFilter()
+        filter.conditions = Set(conditionsOfInterest.map(\.name))
+        filter.activeOnly = true
+        filter.applyPatientSex(gender)
+        if let country = country?.trimmingCharacters(in: .whitespacesAndNewlines), !country.isEmpty {
+            filter.country = country
+        }
+        if let ageYears, (0...130).contains(ageYears) {
+            filter.ageYears = ageYears
+        } else if let ageRange, !ageRange.isEmpty {
+            filter.ageRange = ageRange
+        }
+        if let studyTypeInterest, !studyTypeInterest.isEmpty {
+            filter.studyType = studyTypeInterest
+        }
+        if wantsHealthyVolunteerStudies == true {
+            filter.acceptsHealthyVolunteers = true
+        }
+        return filter
+    }
 }
 
 @Model
@@ -82,7 +131,7 @@ final class UserCondition {
 
 @Model
 final class RecentlyViewedOrganisation {
-    /// `org:123` / `lead:Name` / `collab:456` — see `OrganisationRef.identityKey`.
+    /// `orgn:` natural key, `lead:Name`, or a legacy `org:` / `collab:` rowid. See `OrganisationRef`.
     @Attribute(.unique) var identityKey: String
     var displayName: String
     var viewedAt: Date
@@ -100,7 +149,7 @@ final class RecentlyViewedOrganisation {
 
 @Model
 final class RecentlyViewedSite {
-    /// `site:123` / `raw:Facility|City|Country` — see `SiteRef.identityKey`.
+    /// `siten:` natural key, `raw:` soft key, or a legacy `site:` rowid. See `SiteRef`.
     @Attribute(.unique) var identityKey: String
     var displayName: String
     var viewedAt: Date

@@ -45,6 +45,11 @@ struct AnalyticsView: View {
 
     private var scopeKey: String { "\(activeOnly)-\(excludeHealthy)" }
 
+    /// Ranked lists come from an excl-healthy scope only when `scope` picked one.
+    private var drillDownExcludesHealthy: Bool {
+        excludeHealthy && data.supportsExclHealthyAggregates
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -58,7 +63,7 @@ struct AnalyticsView: View {
                     AnalyticsSection(
                         title: "Top Conditions", icon: "cross.case.fill", color: .red,
                         kind: .condition, data: conditions, loading: loading,
-                        activeOnly: activeOnly, collapsible: true
+                        activeOnly: activeOnly, excludeHealthy: drillDownExcludesHealthy, collapsible: true
                     )
                     if !conditionByYear.isEmpty {
                         ConditionByYearSection(rows: conditionByYear, showEarlierYears: $showEarlierYears)
@@ -66,7 +71,7 @@ struct AnalyticsView: View {
                     AnalyticsSection(
                         title: "Top Countries", icon: "globe", color: .blue,
                         kind: .country, data: countries, loading: loading,
-                        activeOnly: activeOnly, collapsible: true
+                        activeOnly: activeOnly, excludeHealthy: drillDownExcludesHealthy, collapsible: true
                     )
                     AnalyticsSection(
                         title: "Top Sponsors", icon: "building.2.fill", color: .indigo,
@@ -83,22 +88,22 @@ struct AnalyticsView: View {
                     AnalyticsSection(
                         title: "Study Phases", icon: "number.circle.fill", color: .purple,
                         kind: .phase, data: phases, loading: loading,
-                        activeOnly: activeOnly
+                        activeOnly: activeOnly, excludeHealthy: drillDownExcludesHealthy
                     )
                     AnalyticsSection(
                         title: "Study Types", icon: "doc.text.fill", color: .orange,
                         kind: .studyType, data: studyTypes, loading: loading,
-                        activeOnly: activeOnly
+                        activeOnly: activeOnly, excludeHealthy: drillDownExcludesHealthy
                     )
                     AnalyticsSection(
                         title: "Sex Eligibility", icon: "person.2.fill", color: .green,
                         kind: .gender, data: genders, loading: loading,
-                        activeOnly: activeOnly
+                        activeOnly: activeOnly, excludeHealthy: drillDownExcludesHealthy
                     )
                     AnalyticsSection(
                         title: "Trial Status", icon: "circle.fill", color: .teal,
                         kind: .status, data: statuses, loading: loading,
-                        activeOnly: activeOnly
+                        activeOnly: activeOnly, excludeHealthy: drillDownExcludesHealthy
                     )
                 }
                 .padding()
@@ -134,6 +139,7 @@ struct AnalyticsView: View {
     }
 
     private func load() async {
+        let mark = PerfTrace.shared.mark()
         loading = true
         async let c = data.dimensionCounts(.condition, scope: scope, limit: 10)
         async let co = data.dimensionCounts(.country, scope: scope, limit: 10)
@@ -157,6 +163,11 @@ struct AnalyticsView: View {
         years = await y
         conditionByYear = await cby
         loading = false
+        PerfTrace.shared.finish(
+            "Analytics · load",
+            since: mark,
+            detail: activeOnly ? "active only" : "all studies"
+        )
     }
 }
 
@@ -242,6 +253,7 @@ private struct AnalyticsSection: View {
     let data: [DimensionCount]
     let loading: Bool
     var activeOnly: Bool = false
+    var excludeHealthy: Bool = false
     /// Top 5 initially; “Show more” reveals up to 10.
     var collapsible: Bool = false
 
@@ -409,6 +421,7 @@ private struct AnalyticsSection: View {
     private func filter(for item: DimensionCount) -> TrialFilter {
         var filter = TrialFilter()
         filter.activeOnly = activeOnly
+        filter.excludeHealthyVolunteers = excludeHealthy
         switch kind {
         case .condition:    filter.conditions = [item.value]
         case .country:      filter.country = item.value

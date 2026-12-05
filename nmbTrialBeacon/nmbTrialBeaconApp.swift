@@ -45,6 +45,10 @@ struct nmbTrialBeaconApp: App {
         }
     }()
 
+    init() {
+        NumberPadDoneButton.install()
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView()
@@ -57,7 +61,7 @@ struct nmbTrialBeaconApp: App {
                 .task {
                     sync.configure(container: userContainer)
                     ai.configure(store: data.store)
-                    await data.start()
+                    await data.start(userContainer: userContainer)
                 }
                 .onChange(of: scenePhase) { _, phase in
                     switch phase {

@@ -31,6 +31,8 @@ struct TrialSearchView: View {
     @State private var results: [TrialSummary] = []
     @State private var organisationHits: [OrganisationSummary] = []
     @State private var totalCount: Int?
+    /// Unfiltered searches only — a filtered search has no cheap exact total.
+    @State private var searchTotal: Int?
     @State private var cursor: TrialCursor?
     @State private var searchOffset = 0
     @State private var reachedEnd = false
@@ -42,6 +44,7 @@ struct TrialSearchView: View {
     @State private var showingSaveSearch = false
     @State private var didLoadSavedFilters = false
     @State private var saveConfirmation = false
+    @State private var filterPersistTask: Task<Void, Never>?
 
     private let pageSize = 40
     private let organisationSuggestionLimit = 5
@@ -79,8 +82,11 @@ struct TrialSearchView: View {
         )
     }
 
+    /// A single character is treated as no query: it would match a huge, useless
+    /// set, and it shouldn't trigger a search while the user is still typing.
     private var trimmedQuery: String {
-        searchText.trimmingCharacters(in: .whitespaces)
+        let trimmed = searchText.trimmingCharacters(in: .whitespaces)
+        return trimmed.count < 2 ? "" : trimmed
     }
 
     private var isSearching: Bool { !trimmedQuery.isEmpty }
@@ -230,7 +236,12 @@ struct TrialSearchView: View {
             }
         }
         .onChange(of: filter) { _, newValue in
-            SavedFilters.save(newValue)
+            filterPersistTask?.cancel()
+            filterPersistTask = Task {
+                let stable = await data.stabilize(newValue)
+                guard !Task.isCancelled else { return }
+                SavedFilters.save(stable)
+            }
         }
         .onChange(of: trimmedQuery) { old, new in
             let wasSearching = !old.isEmpty
@@ -373,7 +384,9 @@ struct TrialSearchView: View {
             let orgPart = organisationHits.isEmpty
                 ? ""
                 : "\(organisationHits.count) org\(organisationHits.count == 1 ? "" : "s") · "
-            return "\(orgPart)\(results.count)\(reachedEnd ? "" : "+") trials · \(sort.discoverLabel.lowercased())"
+            let trialPart = searchTotal.map { "\($0.formatted()) trial\($0 == 1 ? "" : "s")" }
+                ?? "\(results.count)\(reachedEnd ? "" : "+") trials"
+            return "\(orgPart)\(trialPart) · \(sort.discoverLabel.lowercased())"
         }
         guard let totalCount else {
             return "\(results.count)\(reachedEnd ? "" : "+") trials"
@@ -388,12 +401,15 @@ struct TrialSearchView: View {
     // MARK: - Loading
 
     private func loadFirstPage() async {
+        let mark = PerfTrace.shared.mark()
         isLoadingFirstPage = true
         reachedEnd = false
         cursor = nil
         searchOffset = 0
+        searchTotal = nil
 
         if isSearching {
+            if filter.isEmpty { countSearchTotal(query: trimmedQuery, scope: searchScope) }
             // Organisations first — typing an org name should surface the entity
             // before the long trial list (e.g. "Pfizer" → Organisation Pfizer).
             async let orgsTask = data.searchOrganisations(
@@ -420,12 +436,25 @@ struct TrialSearchView: View {
             countTotal(for: filter)
         }
         isLoadingFirstPage = false
+        let mode = isSearching ? "search" : "browse"
+        PerfTrace.shared.finish(
+            "Search · first page",
+            since: mark,
+            detail: "\(mode) · \(results.count) rows"
+        )
     }
 
     private func countTotal(for target: TrialFilter) {
         Task {
             let total = await data.count(filter: target)
             if target == filter, !isSearching { totalCount = total }
+        }
+    }
+
+    private func countSearchTotal(query: String, scope: TrialSearchScope) {
+        Task {
+            let total = await data.searchMatchCount(query, scope: scope)
+            if query == trimmedQuery, scope == searchScope, filter.isEmpty { searchTotal = total }
         }
     }
 
@@ -857,6 +886,18 @@ struct FilterSheet: View {
                 }
                 Section("Eligibility") {
                     lookupPicker(title: "Sex", selection: $filter.gender, options: data.genders)
+                    if offersAllSexesChoice {
+                        Picker("Sex match", selection: $filter.genderIncludesAll) {
+                            Text("This sex only").tag(false)
+                            Text("Include All").tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .accessibilityLabel("Sex match")
+                        Text("Include All adds studies listed as all sexes.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     lookupPicker(title: "Age group", selection: $filter.ageRange, options: data.ageRanges)
                 }
                 Section("Location") {
@@ -905,7 +946,7 @@ struct FilterSheet: View {
                         }
                     }
                 }
-                Section("Recency") {
+                Section {
                     Picker("Last updated", selection: Binding(
                         get: { filter.lastUpdatedWithinDays },
                         set: { filter.lastUpdatedWithinDays = $0 }
@@ -920,6 +961,10 @@ struct FilterSheet: View {
                         Text("Any time").tag(nil as Int?)
                         ForEach(LastUpdatedOption.allCases) { Text($0.label).tag($0.rawValue as Int?) }
                     }
+                } header: {
+                    Text("Recency")
+                } footer: {
+                    Text("Counted back from the data snapshot date.")
                 }
             }
             .navigationTitle("Filters")
@@ -947,6 +992,13 @@ struct FilterSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+
+    private var offersAllSexesChoice: Bool {
+        let value = filter.gender?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased() ?? ""
+        return value == "MALE" || value == "FEMALE"
     }
 
     private var clearDisabled: Bool {

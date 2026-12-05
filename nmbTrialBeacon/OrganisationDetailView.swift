@@ -319,7 +319,7 @@ struct OrganisationDetailView: View {
                 .scrollTargetBehavior(.viewAligned)
             }
 
-            Text("Last 30 days · based on first-posted / last-updated dates with current status — not proven status transitions.")
+            Text("30 days to the data snapshot · based on first-posted / last-updated dates with current status — not proven status transitions.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -718,6 +718,18 @@ struct OrganisationDetailView: View {
         switch detail.summary.ref {
         case .organisation(let id):
             f.organisationId = String(id)
+            if let canonical = detail.summary.canonicalName {
+                f.organisationCanonicalName = canonical
+                f.organisationClass = detail.summary.organisationClass
+            }
+            switch role {
+            case .leadSponsor: f.organisationRole = "lead_sponsor"
+            case .collaborator: f.organisationRole = "collaborator"
+            case nil: break
+            }
+        case .named(let name, let klass):
+            f.organisationCanonicalName = name
+            f.organisationClass = klass
             switch role {
             case .leadSponsor: f.organisationRole = "lead_sponsor"
             case .collaborator: f.organisationRole = "collaborator"
@@ -727,6 +739,8 @@ struct OrganisationDetailView: View {
             f.leadSponsor = name
         case .collaborator(let id):
             f.collaborators = [String(id)]
+        case .unresolved:
+            break
         }
         f.status = status
         f.phase = phase
@@ -753,7 +767,8 @@ struct OrganisationDetailView: View {
         recentPublications = await pubs
         uniqueSiteCount = await sites
         isFavourite = EntityFavourites.isFavouriteOrganisation(
-            identityKey: ref.identityKey, context: modelContext
+            identityKey: detail?.summary.favouriteKey ?? ref.identityKey,
+            context: modelContext
         )
         isLoading = false
         if let detail {
@@ -770,8 +785,9 @@ struct OrganisationDetailView: View {
 
     private func toggleFavourite() {
         let name = detail?.summary.displayName ?? ref.identityKey
+        let key = detail?.summary.favouriteKey ?? ref.identityKey
         isFavourite = EntityFavourites.toggleOrganisation(
-            identityKey: ref.identityKey,
+            identityKey: key,
             displayName: name,
             context: modelContext
         )
@@ -779,7 +795,7 @@ struct OrganisationDetailView: View {
 
     private func recordView(_ summary: OrganisationSummary) {
         RecentlyViewed.recordOrganisation(
-            identityKey: summary.ref.identityKey,
+            identityKey: summary.favouriteKey,
             displayName: summary.displayName,
             context: modelContext
         )

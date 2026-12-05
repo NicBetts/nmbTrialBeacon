@@ -17,32 +17,50 @@ struct OnboardingView: View {
     @Query private var profiles: [UserProfile]
 
     @AppStorage("hasCompletedOnboarding") private var hasCompletedOnboarding = false
+    @AppStorage(HomeFocus.storageKey) private var homeFocusRaw = HomeFocus.research.rawValue
+    @AppStorage("smartRecommendationsEnabled") private var smartRecommendationsEnabled = true
 
     /// An explicit step rather than a paged `TabView`: the condition step hosts a
     /// searchable `List`, whose own gestures and search presentation fight the
     /// pager's horizontal swipe.
-    private enum Step { case welcome, conditions }
+    private enum Step: Equatable { case welcome, persona, about, conditions }
 
     @State private var step: Step = .welcome
     @State private var selected: Set<String> = []
     @State private var query = ""
     @State private var searchResults: [LookupValue] = []
+    @State private var ageYears: Int?
+    @State private var sex: String?
+    @State private var country: String?
+    @State private var studyType: String?
+    @State private var wantsHealthyVolunteerStudies = false
+    @State private var didLoadProfile = false
+    @State private var skippedAbout = false
 
     private var suggestions: [LookupValue] {
         query.isEmpty ? Array(data.conditions.prefix(30)) : searchResults
     }
 
+    private var isPatient: Bool { homeFocusRaw == HomeFocus.forMe.rawValue }
+
     var body: some View {
-        ZStack {
-            switch step {
-            case .welcome:
-                welcome.transition(.opacity.combined(with: .move(edge: .leading)))
-            case .conditions:
-                conditions.transition(.opacity.combined(with: .move(edge: .trailing)))
+        NavigationStack {
+            ZStack {
+                switch step {
+                case .welcome:
+                    welcome.transition(.opacity.combined(with: .move(edge: .leading)))
+                case .persona:
+                    persona.transition(.opacity.combined(with: .move(edge: .trailing)))
+                case .about:
+                    about.transition(.opacity.combined(with: .move(edge: .trailing)))
+                case .conditions:
+                    conditions.transition(.opacity.combined(with: .move(edge: .trailing)))
+                }
             }
+            .background(Color(.systemGroupedBackground))
+            .animation(.smooth(duration: 0.3), value: step)
+            .onAppear(perform: loadExistingProfile)
         }
-        .background(Color(.systemGroupedBackground))
-        .animation(.smooth(duration: 0.3), value: step)
     }
 
     // MARK: - Pages
@@ -89,7 +107,7 @@ struct OnboardingView: View {
             Spacer(minLength: 0)
 
             Button {
-                step = .conditions
+                step = .persona
             } label: {
                 Text("Get Started").frame(maxWidth: .infinity)
             }
@@ -102,13 +120,142 @@ struct OnboardingView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private var persona: some View {
+        VStack(spacing: 24) {
+            Spacer(minLength: 0)
+            VStack(spacing: 10) {
+                Text("How will you use TrialBeacon?")
+                    .font(.title2.bold())
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("This chooses your Home page. You can change it in Settings.")
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            VStack(spacing: 12) {
+                personaChoice(.research, icon: "books.vertical", message: "Featured studies, nearby research, and what changed in the snapshot.")
+                personaChoice(.forMe, icon: "person.text.rectangle", message: "Active studies that match your age, sex, country, and conditions.")
+            }
+            Spacer(minLength: 0)
+            Button {
+                step = isPatient ? .about : .conditions
+            } label: {
+                Text("Continue").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.glassProminent)
+            .controlSize(.large)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 28)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func personaChoice(_ focus: HomeFocus, icon: String, message: String) -> some View {
+        let selected = homeFocusRaw == focus.rawValue
+        return Button {
+            homeFocusRaw = focus.rawValue
+        } label: {
+            HStack(alignment: .top, spacing: 14) {
+                Image(systemName: icon)
+                    .font(.title3)
+                    .foregroundStyle(.blue)
+                    .frame(width: 28)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(focus.title)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                    Text(message)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(selected ? .blue : .secondary)
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                Color(.secondarySystemGroupedBackground),
+                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var about: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 8) {
+                Text("A few details")
+                    .font(.title2.bold())
+                    .multilineTextAlignment(.center)
+                Text("Patient uses these to filter Home. They stay on this device. Sex also includes studies listed as all sexes.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(.horizontal, 28)
+            .padding(.top, 32)
+            .padding(.bottom, 8)
+
+            Form {
+                Section {
+                    AgeNumberField(years: $ageYears)
+                    Picker("Sex", selection: $sex) {
+                        Text("Not specified").tag(nil as String?)
+                        ForEach(data.genders) { Text($0.display).tag($0.value as String?) }
+                    }
+                    NavigationLink {
+                        SingleSelectList(title: "Country", options: data.countries, selection: $country)
+                    } label: {
+                        LabeledContent("Country", value: country ?? "Not specified")
+                    }
+                    Picker("Study type", selection: $studyType) {
+                        Text("Any").tag(nil as String?)
+                        ForEach(data.studyTypes) { Text($0.display).tag($0.value as String?) }
+                    }
+                    Toggle("Accepts healthy volunteers", isOn: $wantsHealthyVolunteerStudies)
+                } footer: {
+                    Text("On keeps only studies that accept healthy volunteers. Off leaves that choice open.")
+                }
+            }
+            .scrollEdgeEffectStyle(.soft, for: .bottom)
+            .scrollDismissesKeyboard(.immediately)
+
+            GlassEffectContainer(spacing: 10) {
+                VStack(spacing: 10) {
+                    Button {
+                        skippedAbout = false
+                        step = .conditions
+                    } label: {
+                        Text("Continue").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.glassProminent)
+                    .controlSize(.large)
+                    Button("Skip details") {
+                        skippedAbout = true
+                        step = .conditions
+                    }
+                    .font(.subheadline)
+                    .buttonStyle(.glass)
+                }
+            }
+            .padding(.horizontal, 28)
+            .padding(.bottom, 28)
+        }
+    }
+
     private var conditions: some View {
         VStack(spacing: 0) {
             VStack(spacing: 8) {
                 Text("What are you interested in?")
                     .font(.title2.bold())
                     .multilineTextAlignment(.center)
-                Text("Pick any conditions to get suggestions on your Home screen. You can change these any time.")
+                Text(isPatient
+                     ? "Patient matches active studies for these conditions. You can change them in Settings."
+                     : "These personalize Featured and Discover. You can change them in Settings.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -175,6 +322,17 @@ struct OnboardingView: View {
 
     // MARK: - Completion
 
+    private func loadExistingProfile() {
+        guard !didLoadProfile, let profile = profiles.first else { return }
+        didLoadProfile = true
+        selected = Set(profile.conditionsOfInterest.map(\.name))
+        ageYears = profile.ageYears
+        sex = profile.gender
+        country = profile.country
+        studyType = profile.studyTypeInterest
+        wantsHealthyVolunteerStudies = profile.wantsHealthyVolunteerStudies == true
+    }
+
     private func finish() {
         let profile = profiles.first ?? {
             let new = UserProfile()
@@ -182,6 +340,21 @@ struct OnboardingView: View {
             return new
         }()
 
+        if isPatient && !skippedAbout {
+            profile.ageYears = ageYears
+            if let ageYears, (0...130).contains(ageYears) {
+                profile.ageRange = UserProfile.ageBand(for: ageYears)
+            }
+            profile.gender = sex
+            profile.country = country
+            profile.studyTypeInterest = studyType
+            profile.wantsHealthyVolunteerStudies = wantsHealthyVolunteerStudies ? true : nil
+            smartRecommendationsEnabled = true
+        }
+
+        for condition in profile.conditionsOfInterest where !selected.contains(condition.name) {
+            modelContext.delete(condition)
+        }
         for value in selected where !profile.conditionsOfInterest.contains(where: { $0.name == value }) {
             modelContext.insert(UserCondition(name: value, userProfile: profile))
         }

@@ -14,20 +14,8 @@ enum SavedFilters {
 
     static func load() -> TrialFilter? {
         guard let data = UserDefaults.standard.data(forKey: key) else { return nil }
-        // Filters saved before `phases` lacked that key; synthesized Codable
-        // would fail the whole decode.
-        let patched = Self.patchMissingKeys(data)
-        guard let filter = try? JSONDecoder().decode(TrialFilter.self, from: patched),
-              !filter.isEmpty else { return nil }
+        guard let filter = TrialFilter.decoded(from: data), !filter.isEmpty else { return nil }
         return filter
-    }
-
-    private static func patchMissingKeys(_ data: Data) -> Data {
-        guard var obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return data
-        }
-        if obj["phases"] == nil { obj["phases"] = [String]() }
-        return (try? JSONSerialization.data(withJSONObject: obj)) ?? data
     }
 
     static func save(_ filter: TrialFilter) {

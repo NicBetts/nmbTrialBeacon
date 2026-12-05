@@ -21,6 +21,16 @@ extension Date {
         }
         return formatter.string(from: self)
     }
+
+    /// For calendar dates stored as UTC midnight (registry, Drugs@FDA and
+    /// publication dates). The device time zone would show them a day early
+    /// west of UTC.
+    func formattedUTCDateWithUserPreference() -> String {
+        guard let formatter = UserDateFormat.current.utcDateFormatter else {
+            return formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, timeZone: .gmt))
+        }
+        return formatter.string(from: self)
+    }
 }
 
 /// `DateFormatter` construction is expensive relative to formatting, and these
@@ -36,6 +46,7 @@ enum UserDateFormat: String {
     /// for the user's locale.
     var dateFormatter: DateFormatter? { Self.cache.formatter(for: self, withTime: false) }
     var dateTimeFormatter: DateFormatter? { Self.cache.formatter(for: self, withTime: true) }
+    var utcDateFormatter: DateFormatter? { Self.cache.formatter(for: self, withTime: false, utc: true) }
 
     private static let cache = FormatterCache()
 
@@ -43,7 +54,7 @@ enum UserDateFormat: String {
         private let lock = NSLock()
         private var formatters: [String: DateFormatter] = [:]
 
-        func formatter(for style: UserDateFormat, withTime: Bool) -> DateFormatter? {
+        func formatter(for style: UserDateFormat, withTime: Bool, utc: Bool = false) -> DateFormatter? {
             let pattern: String
             switch (style, withTime) {
             case (.system, _):      return nil
@@ -55,12 +66,14 @@ enum UserDateFormat: String {
             case (.iso, true):      pattern = "yyyy-MM-dd HH:mm"
             }
 
+            let key = utc ? pattern + "|UTC" : pattern
             lock.lock()
             defer { lock.unlock() }
-            if let existing = formatters[pattern] { return existing }
+            if let existing = formatters[key] { return existing }
             let formatter = DateFormatter()
             formatter.dateFormat = pattern
-            formatters[pattern] = formatter
+            if utc { formatter.timeZone = .gmt }
+            formatters[key] = formatter
             return formatter
         }
     }

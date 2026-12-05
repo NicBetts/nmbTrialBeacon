@@ -137,7 +137,9 @@ private struct PulseRecentActivityHeader: View {
     }
 
     private func activityLine(_ a: PulseRecentActivity) -> Text {
-        Text("In the last 30 days, \(emphasized(a.newTrials)) new trials were posted, \(emphasized(a.beganRecruiting)) began recruiting, \(emphasized(a.completed)) completed, and \(emphasized(a.terminated)) were terminated.")
+        // Status counts are records updated in the window with that current status —
+        // the registry never publishes the day a status changed.
+        Text("In the 30 days to the data snapshot, \(emphasized(a.newTrials)) new trials were posted, and records were updated for \(emphasized(a.beganRecruiting)) recruiting, \(emphasized(a.completed)) completed and \(emphasized(a.terminated)) terminated trials.")
     }
 
     private func emphasized(_ value: Int) -> Text {

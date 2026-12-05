@@ -52,10 +52,11 @@ actor TrialStore {
     private static let expectedApplicationID: Int64 = 0x5442_4541
     /// Inclusive schema range this client opens.
     /// Refuse newer (decoder/file mismatch) and older than the floor (unsupported paths).
-    /// v13 = publications + Drugs@FDA; v14 = site pub counters + Discover browse tables.
-    /// See `IOS_CHANGES_schema_v13.md` / `IOS_CHANGES_schema_v14.md`.
-    static let minimumSchemaVersion: Int64 = 13
-    static let supportedSchemaVersion: Int64 = 14
+    /// v15 = phone and email inside `detail_z` only (`c`, and location index 8).
+    /// v16 = held-back detailed descriptions, and compressed publication text.
+    /// See `IOS_CHANGES_schema_v16.md`.
+    static let minimumSchemaVersion: Int64 = 15
+    static let supportedSchemaVersion: Int64 = 16
 
     private var db: OpaquePointer?
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -64,6 +65,10 @@ actor TrialStore {
     // Precomputed per-value trial counts from the lookup_* tables. Used both to
     // pick a join strategy and to answer single-dimension counts without a query.
     private var totalTrialCount = 0
+    /// `db_metadata.source_snapshot_date`. "Last N days" windows end here: the
+    /// bundle is a registry snapshot, so the device clock would shrink every
+    /// recent count as the file ages.
+    private var snapshotEpoch: Int64?
     private var lookupCounts: [LookupDimension: [String: Int]] = [:]
     private var conditionCache: [String: ConditionLookup?] = [:]
     /// Enum display strings from the four tiny lookup tables (14 / 3 / 7 / 3 rows).
@@ -91,6 +96,8 @@ actor TrialStore {
     /// Schema v6+: `agg_condition_by_year.scope` + `*_excl_healthy` aggregates.
     private var conditionByYearHasScope = false
     private(set) var hasExclHealthyAggregates = false
+    /// `lookup_condition.is_population` — backs the exclude-healthy filter.
+    private var hasPopulationFlag = false
     /// Schema v7+: `trial_fts.brief_summary` — full summary text is searchable.
     private var ftsHasBriefSummary = false
     /// Pulse tables (generator; may land with / after v7).
@@ -132,6 +139,13 @@ actor TrialStore {
     private(set) var hasLookupIntervention = false
     /// Schema v14+: `popular_intervention`.
     private(set) var hasPopularIntervention = false
+    /// Schema v16: `publication.title_z` and the other three text blobs.
+    private var usesCompressedPublicationText = false
+    /// Schema v16: `trial.detailed_description_external`.
+    private var hasDetailedDescriptionExternal = false
+    /// Schema v16 fetch recipe from `db_metadata`. Empty on v15.
+    private(set) var detailedDescriptionURLTemplate: String?
+    private(set) var detailedDescriptionJSONPath: String?
     /// Populated at open for Data Status / console debugging.
     private(set) var capabilityReport: DatabaseCapabilityReport?
     private var databaseFileURL: URL?
@@ -139,6 +153,11 @@ actor TrialStore {
     private var siteIndexV9: SiteIndexV9?
     private var cachedOrganisationEntityCount: Int?
     private var cachedSiteEntityCount: Int?
+    // The file is immutable, so these live as long as the connection.
+    private var interventionSearchCounts: [String: Int] = [:]
+    private var leadSponsorRankings: [String: [DimensionCount]] = [:]
+    private var collaboratorRankings: [String: [DimensionCount]] = [:]
+    private var nearbyUnsitedLocations: NearbyUnsitedLocations?
     /// Schema v3+: preset DEFLATE dictionaries keyed by compressed column name.
     private var dictionaries: [String: Data] = [:]
 
@@ -221,10 +240,16 @@ actor TrialStore {
         loadDictionaries()
         loadDisplayNames()
         loadSelectivityStats()
-        if role == .primary {
-            capabilityReport = buildCapabilityReport(fileURL: url)
-            print(capabilityReport?.consoleLine ?? "ℹ️ [TrialStore] capability report unavailable.")
-        }
+    }
+
+    /// Row counts for the data-status sheet. Kept off `open` so the launch
+    /// screen is not waiting on multi-million-row counts.
+    func publishCapabilityReport() -> DatabaseCapabilityReport? {
+        guard let url = databaseFileURL else { return nil }
+        let report = buildCapabilityReport(fileURL: url)
+        capabilityReport = report
+        print(report.consoleLine)
+        return report
     }
 
     private func detectCapabilities() {
@@ -242,6 +267,7 @@ actor TrialStore {
         usesCompressedStudyPopulation = columnExists("eligibility", "study_population_z")
         conditionByYearHasScope = columnExists("agg_condition_by_year", "scope")
         hasExclHealthyAggregates = columnExists("db_metadata", "total_trials_excl_healthy")
+        hasPopulationFlag = columnExists("lookup_condition", "is_population")
         if usesDetailBlob {
             print("ℹ️ [TrialStore] detail_z present — decoding packed outcomes/sites/interventions/sponsors.")
         } else {
@@ -312,11 +338,39 @@ actor TrialStore {
         if hasPopularCondition || hasLookupIntervention || hasPopularIntervention {
             print("ℹ️ [TrialStore] schema v14: popular_condition=\(hasPopularCondition) lookup_intervention=\(hasLookupIntervention) popular_intervention=\(hasPopularIntervention).")
         }
+        usesCompressedPublicationText = hasPublications && columnExists("publication", "title_z")
+        hasDetailedDescriptionExternal = columnExists("trial", "detailed_description_external")
+        if usesCompressedPublicationText {
+            print("ℹ️ [TrialStore] publication text is compressed (schema v16).")
+        }
+        if hasDetailedDescriptionExternal {
+            loadDetailedDescriptionFetch()
+            print("ℹ️ [TrialStore] detailed_description_external present (schema v16).")
+        }
         loadFdaCatalogNorms()
     }
 
-    /// Ingredient + brand names for “in Drugs@FDA catalog” badges on intervention browse.
-    /// Separate from `trial_drug`, which only links a sparse subset of trial interventions.
+    /// The registry URL and JSON path for a description this file left out.
+    /// Read once. The study page link is separate and is not this URL.
+    private func loadDetailedDescriptionFetch() {
+        guard columnExists("db_metadata", "detailed_description_url_template"),
+              columnExists("db_metadata", "detailed_description_json_path") else { return }
+        let stmt = prepare("""
+            SELECT detailed_description_url_template, detailed_description_json_path
+              FROM db_metadata WHERE id = 1
+            """)
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return }
+        detailedDescriptionURLTemplate = text(stmt, 0)
+        detailedDescriptionJSONPath = text(stmt, 1)
+    }
+
+    func descriptionFetchConfig() -> (template: String?, path: String?) {
+        (detailedDescriptionURLTemplate, detailedDescriptionJSONPath)
+    }
+
+    /// Ingredient and brand names for “in Drugs@FDA catalog” badges.
+    /// The `trial_drug` scan is `loadTrialDrugCatalogNorms`, after the UI is up.
     private func loadFdaCatalogNorms() {
         fdaCatalogNorms = []
         guard hasFdaDrugs else { return }
@@ -343,11 +397,25 @@ actor TrialStore {
         }
         fdaCatalogNorms = norms
         print("ℹ️ [TrialStore] Drugs@FDA catalog norms: \(norms.count) (for intervention browse badges).")
-        if hasTrialDrug {
-            let links = scalarCount("SELECT COUNT(*) FROM trial_drug")
-            if links < 100 {
-                print("⚠️ [TrialStore] trial_drug has only \(links) row(s) — Trial Detail FDA badges will be rare until the generator refill links more interventions.")
+    }
+
+    /// Salt-form intervention names matched in `trial_drug`. Not part of open:
+    /// scanning that table held the launch screen.
+    func loadTrialDrugCatalogNorms() {
+        guard hasTrialDrug else { return }
+        var norms = fdaCatalogNorms
+        let linkedStmt = prepare("SELECT DISTINCT original_intervention FROM trial_drug")
+        defer { sqlite3_finalize(linkedStmt) }
+        while sqlite3_step(linkedStmt) == SQLITE_ROW {
+            if let raw = text(linkedStmt, 0) {
+                let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !key.isEmpty { norms.insert(key) }
             }
+        }
+        fdaCatalogNorms = norms
+        let links = scalarCount("SELECT COUNT(*) FROM trial_drug")
+        if links < 100 {
+            print("⚠️ [TrialStore] trial_drug has only \(links) row(s) — Trial Detail FDA badges will be rare until the generator refill links more interventions.")
         }
     }
 
@@ -492,8 +560,12 @@ actor TrialStore {
     /// thousand rows in total, so this costs ~1 ms at launch and saves seconds
     /// later on both filtering and counting.
     private func loadSelectivityStats() {
-        let totalStmt = prepare("SELECT total_trials FROM db_metadata WHERE id = 1")
-        if sqlite3_step(totalStmt) == SQLITE_ROW { totalTrialCount = Int(int(totalStmt, 0)) }
+        let totalStmt = prepare("SELECT total_trials, source_snapshot_date FROM db_metadata WHERE id = 1")
+        if sqlite3_step(totalStmt) == SQLITE_ROW {
+            totalTrialCount = Int(int(totalStmt, 0))
+            let snapshot = int(totalStmt, 1)
+            snapshotEpoch = snapshot > 0 ? snapshot : nil
+        }
         sqlite3_finalize(totalStmt)
 
         // Conditions are deliberately excluded — that table is far too large to
@@ -532,7 +604,7 @@ actor TrialStore {
         return result
     }
 
-    /// Schema contract checks. Only v13–v14 open. Newer files are refused
+    /// Schema contract checks. v15–v16 open. Newer files are refused
     /// (decoder/file mismatch); older files are refused (unsupported paths).
     private func verifyIdentity() throws {
         let appID = pragmaInt("application_id")
@@ -617,6 +689,24 @@ actor TrialStore {
     private func date(_ stmt: OpaquePointer?, _ i: Int32) -> Date? {
         guard sqlite3_column_type(stmt, i) != SQLITE_NULL else { return nil }
         return Date(timeIntervalSince1970: sqlite3_column_double(stmt, i))
+    }
+
+    /// Publication title, journal, and URLs. Plain text on v15, `*_z` blobs on v16.
+    private func publicationText(_ stmt: OpaquePointer?, _ index: Int32, compressedColumn: String) -> String? {
+        if usesCompressedPublicationText {
+            return compressedText(stmt, index, column: compressedColumn)
+        }
+        return text(stmt, index)
+    }
+
+    private var publicationTitleSQL: String {
+        usesCompressedPublicationText ? "p.title_z, p.journal_name_z" : "p.title, p.journal_name"
+    }
+
+    private var publicationURLSQL: String {
+        usesCompressedPublicationText
+            ? "p.landing_page_url_z, p.open_access_url_z"
+            : "p.landing_page_url, p.open_access_url"
     }
 
     /// Reads a `*_z` BLOB column and inflates it to text, using the column's
@@ -771,7 +861,14 @@ actor TrialStore {
         return matchCount * 100 < totalTrialCount
     }
 
-    private func whereClause(_ f: TrialFilter, isCount: Bool = false) -> (String, [SQLArg]) {
+    /// Start of a "last `days` days" window ending at the data snapshot.
+    private func recentCutoff(days: Int) -> Int64 {
+        let end = snapshotEpoch ?? Int64(Date().timeIntervalSince1970)
+        return end - Int64(days) * 86_400
+    }
+
+    private func whereClause(_ filter: TrialFilter, isCount: Bool = false) -> (String, [SQLArg]) {
+        let f = applyStableIdentities(filter)
         var clauses: [String] = []
         var args: [SQLArg] = []
 
@@ -788,7 +885,16 @@ actor TrialStore {
             clauses.append("trial.phase = ?")
             args.append(.text(s))
         }
-        if let s = f.gender { clauses.append("trial.gender_eligibility = ?"); args.append(.text(s)) }
+        if let raw = f.gender?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            let value = raw.uppercased()
+            if f.genderIncludesAll, value == "MALE" || value == "FEMALE" {
+                clauses.append("trial.gender_eligibility IN (?, 'ALL')")
+                args.append(.text(value))
+            } else {
+                clauses.append("trial.gender_eligibility = ?")
+                args.append(.text(value))
+            }
+        }
         if let s = f.leadSponsor { clauses.append("trial.lead_sponsor_name = ?"); args.append(.text(s)) }
         if hasOrganisations, let orgIdText = f.organisationId, let orgId = Int64(orgIdText) {
             if let role = f.organisationRole, !role.isEmpty {
@@ -832,6 +938,30 @@ actor TrialStore {
             args.append(.int(expanded ? 1 : 0))
         }
         if f.activeOnly { clauses.append("trial.is_active = 1") }
+        if f.excludeHealthyVolunteers, hasPopulationFlag {
+            // Same rule as the generator's `*_excl_healthy` scopes; a NULL primary condition stays in.
+            clauses.append("""
+                NOT EXISTS (
+                    SELECT 1 FROM lookup_condition lc
+                     WHERE lc.value = trial.primary_condition AND lc.is_population = 1
+                )
+                """)
+        }
+        if let ingredient = f.fdaIngredient {
+            if hasFdaDrugs, hasTrialDrug {
+                clauses.append("""
+                    trial.trial_id IN (
+                        SELECT td.trial_id FROM trial_drug td
+                        WHERE td.fda_drug_id IN (
+                            SELECT d.fda_drug_id FROM fda_drug d WHERE d.canonical_ingredient = ?
+                        )
+                    )
+                    """)
+                args.append(.text(ingredient))
+            } else {
+                clauses.append("0")
+            }
+        }
 
         // Schema v9 results flags — presence filters join `trial_results`.
         if hasTrialResults {
@@ -853,14 +983,12 @@ actor TrialStore {
         }
 
         if let days = f.lastUpdatedWithinDays {
-            let cutoff = Int64(Date().addingTimeInterval(-Double(days) * 86_400).timeIntervalSince1970)
             clauses.append("trial.last_update_post_date >= ?")
-            args.append(.int(cutoff))
+            args.append(.int(recentCutoff(days: days)))
         }
         if let days = f.firstPostedWithinDays {
-            let cutoff = Int64(Date().addingTimeInterval(-Double(days) * 86_400).timeIntervalSince1970)
             clauses.append("trial.first_posted_date >= ?")
-            args.append(.int(cutoff))
+            args.append(.int(recentCutoff(days: days)))
         }
         if let country = f.country {
             // Schema v2: distinct countries live in `trial_country`. Schema v1
@@ -896,9 +1024,11 @@ actor TrialStore {
             }
             for norm in norms { args.append(.text(norm)) }
         }
-        if hasCollaborators, !f.collaborators.isEmpty {
-            let ids = f.collaborators.compactMap { Int64($0) }
-            if !ids.isEmpty {
+        if hasCollaborators, !f.collaboratorIdentities.isEmpty || !f.collaborators.isEmpty {
+            let ids = collaboratorIds(for: f)
+            if ids.isEmpty {
+                clauses.append("0")
+            } else if !ids.isEmpty {
                 let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
                 clauses.append("""
                     trial.trial_id IN (
@@ -909,7 +1039,12 @@ actor TrialStore {
                 for id in ids { args.append(.int(id)) }
             }
         }
-        if let bit = f.stdAgesBit, usesStdAgesBitmask {
+        if let years = f.ageYears, (0...130).contains(years) {
+            clauses.append("(trial.max_age_years IS NULL OR trial.max_age_years >= ?)")
+            args.append(.double(Double(years)))
+            clauses.append("(trial.min_age_years IS NULL OR trial.min_age_years <= ?)")
+            args.append(.double(Double(years)))
+        } else if let bit = f.stdAgesBit, usesStdAgesBitmask {
             // Schema v3 bit set — faster and correct (LIKE '%ADULT%' matched OLDER_ADULT).
             clauses.append("(trial.std_ages & ?) != 0")
             args.append(.int(bit))
@@ -920,13 +1055,88 @@ actor TrialStore {
             clauses.append("(trial.min_age_years IS NULL OR trial.min_age_years <= ?)")
             args.append(.double(bounds.upper))
         }
+        if f.acceptsHealthyVolunteers == true {
+            clauses.append("trial.healthy_volunteers = 1")
+        }
 
         return (clauses.isEmpty ? "" : "WHERE " + clauses.joined(separator: " AND "), args)
     }
 
+    /// Natural keys win over stored row ids. A missing organisation or site becomes
+    /// an id that matches nothing, so a stale number cannot return the wrong entity.
+    private func applyStableIdentities(_ filter: TrialFilter) -> TrialFilter {
+        var f = filter
+        if let name = f.organisationCanonicalName {
+            let klass = f.organisationClass ?? ""
+            if let id = organisationId(canonicalName: name, organisationClass: klass) {
+                f.organisationId = String(id)
+            } else {
+                f.organisationId = "-1"
+            }
+        }
+        if let name = f.siteCanonicalName {
+            let city = f.siteCity ?? ""
+            let country = f.siteCountry ?? ""
+            if let id = siteId(canonicalName: name, city: city, country: country) {
+                f.siteId = String(id)
+                f.siteKey = nil
+            } else {
+                f.siteId = "-1"
+                f.siteKey = nil
+            }
+        }
+        return f
+    }
+
+    private func collaboratorIds(for filter: TrialFilter) -> [Int64] {
+        if !filter.collaboratorIdentities.isEmpty {
+            return filter.collaboratorIdentities.compactMap { token in
+                let parts = token.components(separatedBy: "\u{1e}")
+                guard let name = parts.first, !name.isEmpty else { return nil }
+                let klass = parts.count > 1 ? parts[1] : ""
+                return collaboratorId(name: name, agencyClass: klass)
+            }
+        }
+        return filter.collaborators.compactMap { Int64($0) }
+    }
+
     // MARK: - Counts
 
+    /// Which of these NCT IDs are already rows in this copy. Used to split a
+    /// live registry list into new studies and ones this file already has.
+    func containedNCTIds(_ ids: [String]) -> Set<String> {
+        var found = Set<String>()
+        let chunk = 400
+        var start = 0
+        while start < ids.count {
+            let end = min(start + chunk, ids.count)
+            let slice = Array(ids[start..<end])
+            let marks = Array(repeating: "?", count: slice.count).joined(separator: ",")
+            let stmt = prepare(
+                "SELECT nct_id FROM trial WHERE nct_id IN (\(marks))",
+                slice.map { SQLArg.text($0) })
+            defer { sqlite3_finalize(stmt) }
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let id = text(stmt, 0) { found.insert(id) }
+            }
+            start = end
+        }
+        return found
+    }
+
+    /// One active study, chosen at random. The caller times whatever it does
+    /// with the id; this lookup is not part of that measurement.
+    func randomActiveNCTId() -> String? {
+        let stmt = prepare(
+            "SELECT nct_id FROM trial WHERE is_active = 1 ORDER BY RANDOM() LIMIT 1",
+            [])
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return text(stmt, 0)
+    }
+
     func count(filter: TrialFilter) -> Int {
+        let filter = applyStableIdentities(filter)
         // `siteKey` is not expressible in `whereClause` — never fall through to a
         // corpus COUNT (same class of bug as Org’s global precomputed totals).
         if let siteKey = filter.siteKey, !siteKey.isEmpty, filter.siteId == nil {
@@ -937,6 +1147,43 @@ actor TrialStore {
         let stmt = prepare("SELECT COUNT(*) FROM trial \(whereSQL)", args)
         defer { sqlite3_finalize(stmt) }
         return sqlite3_step(stmt) == SQLITE_ROW ? Int(int(stmt, 0)) : 0
+    }
+
+    /// One grouped count for a filter. `status` on the filter is ignored so each
+    /// recruitment status can be shown beside the total.
+    func statusCounts(filter: TrialFilter) -> [StatusCount] {
+        let filter = applyStableIdentities(filter)
+        if let siteKey = filter.siteKey, !siteKey.isEmpty, filter.siteId == nil {
+            return []
+        }
+        var grouped = filter
+        grouped.status = nil
+        let (whereSQL, args) = whereClause(grouped, isCount: true)
+        let stmt = prepare("""
+            SELECT trial.overall_status, COUNT(*)
+              FROM trial
+              \(whereSQL)
+             GROUP BY trial.overall_status
+            """, args)
+        defer { sqlite3_finalize(stmt) }
+        var rows: [StatusCount] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let status = text(stmt, 0) ?? ""
+            guard !status.isEmpty else { continue }
+            rows.append(StatusCount(status: status, count: Int(int(stmt, 1))))
+        }
+        let order = [
+            "RECRUITING",
+            "NOT_YET_RECRUITING",
+            "ENROLLING_BY_INVITATION",
+            "ACTIVE_NOT_RECRUITING"
+        ]
+        return rows.sorted { lhs, rhs in
+            let left = order.firstIndex(of: lhs.status) ?? order.count
+            let right = order.firstIndex(of: rhs.status) ?? order.count
+            if left != right { return left < right }
+            return lhs.count > rhs.count
+        }
     }
 
     /// An unfiltered count, or one narrowed by a single lookup dimension, is
@@ -951,12 +1198,17 @@ actor TrialStore {
         // headed with the global recruiting total.
         guard f.lastUpdatedWithinDays == nil, f.firstPostedWithinDays == nil,
               f.ageRange == nil, !f.activeOnly, f.collaborators.isEmpty,
-              f.leadSponsor == nil, f.organisationId == nil, f.organisationRole == nil,
-              f.siteId == nil, f.siteKey == nil,
+              f.collaboratorIdentities.isEmpty,
+              f.leadSponsor == nil, f.organisationId == nil, f.organisationCanonicalName == nil,
+              f.organisationRole == nil,
+              f.siteId == nil, f.siteCanonicalName == nil, f.siteKey == nil,
               f.hasResults == nil,
               f.fdaRegulatedDrug == nil, f.hasExpandedAccess == nil,
               f.hasSeriousAdverseEvents == nil, f.hasOtherAdverseEvents == nil,
               f.hasStatisticalAnalysis == nil,
+              f.fdaIngredient == nil, !f.excludeHealthyVolunteers,
+              !f.genderIncludesAll,
+              f.ageYears == nil, f.acceptsHealthyVolunteers == nil,
               f.phases.isEmpty else { return nil }
 
         var dimensions = 0
@@ -987,6 +1239,7 @@ actor TrialStore {
     // MARK: - Paged browse (keyset pagination)
 
     func page(filter: TrialFilter, sort: TrialSort, after cursor: TrialCursor?, limit: Int) -> [TrialSummary] {
+        let filter = applyStableIdentities(filter)
         // Soft-key site filter cannot use `trial_site` — scan detail_z (v9 path,
         // or a v10 file opened with a raw SiteRef before id resolution).
         if let siteKey = filter.siteKey, !siteKey.isEmpty, filter.siteId == nil {
@@ -1041,12 +1294,22 @@ actor TrialStore {
                 offset: Int, limit: Int) -> [TrialSummary] {
         guard let match = Self.ftsQuery(query, scope: scope) else { return [] }
 
+        // Schema v7: weight titles above summary prose so a passing mention in
+        // brief_summary doesn't bury a title hit (bm25 column order = FTS decl).
+        let relevanceOrder = scope == .all && ftsHasBriefSummary
+            ? "ORDER BY bm25(trial_fts, 10.0, 10.0, 5.0, 5.0, 5.0, 1.0)"
+            : "ORDER BY trial_fts.rank"
+
+        let (whereSQL, filterArgs) = whereClause(filter)
+        if sort == .relevance, whereSQL.isEmpty {
+            return searchRankedInIndex(match: match, orderSQL: relevanceOrder, offset: offset, limit: limit)
+        }
+
         // The FTS5 MATCH operand must be the table name itself — an alias is not
         // accepted for the hidden match column, so this join stays unaliased.
         var clauses = ["trial_fts MATCH ?"]
         var args: [SQLArg] = [.text(match)]
 
-        let (whereSQL, filterArgs) = whereClause(filter)
         if !whereSQL.isEmpty {
             clauses.append(String(whereSQL.dropFirst("WHERE ".count)))
             args.append(contentsOf: filterArgs)
@@ -1058,13 +1321,7 @@ actor TrialStore {
         let orderSQL: String
         switch sort {
         case .relevance:
-            // Schema v7: weight titles above summary prose so a passing mention in
-            // brief_summary doesn't bury a title hit (bm25 column order = FTS decl).
-            if scope == .all, ftsHasBriefSummary {
-                orderSQL = "ORDER BY bm25(trial_fts, 10.0, 10.0, 5.0, 5.0, 5.0, 1.0)"
-            } else {
-                orderSQL = "ORDER BY trial_fts.rank"
-            }
+            orderSQL = relevanceOrder
         case .lastUpdatedDesc:
             orderSQL = "ORDER BY trial.last_update_post_date DESC, trial.trial_id DESC"
         case .firstPostedDesc:
@@ -1089,6 +1346,65 @@ actor TrialStore {
         return results
     }
 
+    /// Unfiltered relevance page: rank inside the FTS index, then read only the
+    /// page's trial rows. Joining first makes SQLite load every match's summary
+    /// columns before sorting. Every `trial_fts` row has a `trial` row, so the
+    /// ids and their order are the same as the joined query's.
+    private func searchRankedInIndex(match: String, orderSQL: String, offset: Int, limit: Int) -> [TrialSummary] {
+        let rankStmt = prepare("""
+            SELECT trial_fts.rowid FROM trial_fts
+            WHERE trial_fts MATCH ?
+            \(orderSQL)
+            LIMIT ? OFFSET ?
+            """, [.text(match), .int(Int64(limit)), .int(Int64(offset))])
+        var ids: [Int64] = []
+        while sqlite3_step(rankStmt) == SQLITE_ROW { ids.append(int(rankStmt, 0)) }
+        sqlite3_finalize(rankStmt)
+        guard !ids.isEmpty else { return [] }
+
+        let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
+        let stmt = prepare("""
+            SELECT \(summaryColumns("trial.")) FROM trial
+            WHERE trial.trial_id IN (\(placeholders))
+            """, ids.map { .int($0) })
+        defer { sqlite3_finalize(stmt) }
+        var byId: [Int64: TrialSummary] = [:]
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let row = summary(from: stmt)
+            byId[row.trialId] = row
+        }
+        return ids.compactMap { byId[$0] }
+    }
+
+    /// Total matches for a search with no filter — the same rows `search` pages
+    /// through. `nil` when the query has no terms or was interrupted.
+    func searchMatchCount(_ query: String, scope: TrialSearchScope = .all) -> Int? {
+        guard let match = Self.ftsQuery(query, scope: scope) else { return nil }
+        let stmt = prepare("SELECT COUNT(*) FROM trial_fts WHERE trial_fts MATCH ?", [.text(match)])
+        defer { sqlite3_finalize(stmt) }
+        return sqlite3_step(stmt) == SQLITE_ROW ? Int(int(stmt, 0)) : nil
+    }
+
+    /// Intervention cards open an Interventions-scoped search for their value, so
+    /// they show that search's match count rather than the exact-name
+    /// `lookup_intervention.trial_count` (Exercise: 1,747 exact vs 14,007 listed).
+    /// There is no trial↔intervention table to open an exact-name list instead.
+    func withInterventionSearchCounts(_ rows: [InterventionLookupValue]) -> [InterventionLookupValue] {
+        rows.map { row in
+            let count: Int
+            if let cached = interventionSearchCounts[row.value] {
+                count = cached
+            } else if let fresh = searchMatchCount(row.value, scope: .interventions) {
+                interventionSearchCounts[row.value] = fresh
+                count = fresh
+            } else {
+                return row
+            }
+            return InterventionLookupValue(value: row.value, trialCount: count,
+                                           type: row.type, inFdaCatalog: row.inFdaCatalog)
+        }
+    }
+
     /// Turns free text into a safe FTS5 MATCH expression: every term is quoted
     /// (so user input can't be interpreted as query syntax) and prefix-matched.
     /// Optional column filter scopes to titles / conditions / etc.
@@ -1098,7 +1414,9 @@ actor TrialStore {
             .components(separatedBy: CharacterSet.alphanumerics.inverted)
             .filter { !$0.isEmpty }
         guard !terms.isEmpty else { return nil }
-        let body = terms.map { "\"\($0)\"*" }.joined(separator: " ")
+        // A one-character prefix expands to every token with that initial
+        // ("hepatitis c" → any c-word): slow and never what was meant.
+        let body = terms.map { $0.count < 2 ? "\"\($0)\"" : "\"\($0)\"*" }.joined(separator: " ")
         if let columns = scope.ftsColumnFilter {
             return "\(columns): (\(body))"
         }
@@ -1128,13 +1446,14 @@ actor TrialStore {
                 """
         }
         let officialTitleSQL = usesCompressedOfficialTitle ? "official_title_z" : "official_title"
+        let externalSQL = hasDetailedDescriptionExternal ? ", detailed_description_external" : ""
         let sql = """
             SELECT \(summaryColumns()),
                    \(officialTitleSQL), brief_summary_z, detailed_description_z,
                    \(dateAndGenderSQL), std_ages, healthy_volunteers,
                    enrollment_count, why_stopped, lead_sponsor_name,
                    has_results, fda_regulated_drug, has_expanded_access
-                   \(detailColumn)
+                   \(detailColumn)\(externalSQL)
             FROM trial WHERE nct_id = ? LIMIT 1
             """
         let stmt = prepare(sql, [.text(nctId)])
@@ -1211,12 +1530,15 @@ actor TrialStore {
         let hasResults = boolValue(stmt, hasResultsCol)
         let collabs = hasCollaborators ? collaborators(trialId: s.trialId) : []
         let resultsSummary = (hasTrialResults && hasResults) ? trialResults(trialId: s.trialId) : nil
+        let detailedDescription = compressedText(stmt, detailedCol, column: "detailed_description_z")
+        let descriptionHeldBack = detailedDescriptionHeldBack(stmt, detailBlobCol: detailBlobCol, text: detailedDescription)
 
         return TrialDetail(
             summary: s,
             officialTitle: officialTitle,
             briefSummary: compressedText(stmt, briefCol, column: "brief_summary_z"),
-            detailedDescription: compressedText(stmt, detailedCol, column: "detailed_description_z"),
+            detailedDescription: detailedDescription,
+            detailedDescriptionHeldBack: descriptionHeldBack,
             startDateDisplay: startDateDisplay,
             completionDateDisplay: completionDateDisplay,
             firstPostedDateDisplay: firstPostedDateDisplay,
@@ -1239,8 +1561,19 @@ actor TrialStore {
             sponsors: packed.sponsors,
             collaborators: collabs,
             results: resultsSummary,
-            eligibility: eligibility(trialId: s.trialId)
+            eligibility: eligibility(trialId: s.trialId),
+            centralContacts: packed.centralContacts
         )
+    }
+
+    /// Flag 1 and no stored text: the registry has a description this file left out.
+    /// A blob is shown even if the flag is also set.
+    private func detailedDescriptionHeldBack(_ stmt: OpaquePointer?, detailBlobCol: Int32, text: String?) -> Bool {
+        guard hasDetailedDescriptionExternal else { return false }
+        let flagCol = usesDetailBlob ? detailBlobCol + 1 : detailBlobCol
+        guard boolValue(stmt, flagCol) else { return false }
+        let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty
     }
 
     private func decodeStdAges(_ stmt: OpaquePointer?, _ i: Int32) -> [String] {
@@ -1263,10 +1596,14 @@ actor TrialStore {
         var interventions: [TrialInterventionInfo] = []
         var outcomes: [TrialOutcomeInfo] = []
         var sponsors: [TrialSponsorInfo] = []
+        var centralContacts: [StudyContact] = []
     }
 
     /// Schema v2 `detail_z` JSON (§4.2): keys `o`/`l`/`i`/`s`, positional rows.
     /// Schema v9: `"s"` is lead-only; collaborators live in `trial_collaborator`.
+    /// Schema v15: key `c` is central contacts. Location index 8 is that site's
+    /// contacts, and only when the site has one. Indexes 0–7 stay put.
+    /// Missing `c` or a missing index 8 means "not in this file".
     private static func decodePackedDetail(_ json: Data?) -> PackedDetail {
         guard let json,
               let root = try? JSONSerialization.jsonObject(with: json) as? [String: Any] else {
@@ -1284,19 +1621,39 @@ actor TrialStore {
             if row[i] is NSNull { return nil }
             return (row[i] as? NSNumber)?.doubleValue
         }
+        func blank(_ value: String?) -> String? {
+            guard let value else { return nil }
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        func contacts(from value: Any?) -> [StudyContact] {
+            guard let rows = value as? [[Any]] else { return [] }
+            return rows.compactMap { row in
+                let contact = StudyContact(
+                    name: blank(str(row, 0)),
+                    role: blank(str(row, 1)),
+                    phone: blank(str(row, 2)),
+                    phoneExt: blank(str(row, 3)),
+                    email: blank(str(row, 4))
+                )
+                return contact.hasReachableAddress ? contact : nil
+            }
+        }
 
         var packed = PackedDetail()
+        packed.centralContacts = contacts(from: root["c"])
         packed.outcomes = rows("o").map {
             TrialOutcomeInfo(type: str($0, 0) ?? "OTHER",
                              measure: str($0, 1) ?? "",
                              timeFrame: str($0, 2),
                              details: str($0, 3))
         }
-        packed.locations = rows("l").map {
-            TrialLocationInfo(facilityName: str($0, 0), city: str($0, 1),
-                              state: str($0, 2), country: str($0, 3),
-                              postalCode: str($0, 4), status: str($0, 5),
-                              latitude: num($0, 6), longitude: num($0, 7))
+        packed.locations = rows("l").map { row in
+            TrialLocationInfo(facilityName: str(row, 0), city: str(row, 1),
+                              state: str(row, 2), country: str(row, 3),
+                              postalCode: str(row, 4), status: str(row, 5),
+                              latitude: num(row, 6), longitude: num(row, 7),
+                              contacts: row.count > 8 ? contacts(from: row[8]) : [])
         }
         packed.interventions = rows("i").map {
             TrialInterventionInfo(type: str($0, 0), typeDisplay: str($0, 1),
@@ -1452,9 +1809,9 @@ actor TrialStore {
     func publications(trialId: Int64) -> [TrialPublication] {
         guard hasPublications else { return [] }
         let stmt = prepare("""
-            SELECT p.publication_id, p.pmid, p.doi, p.openalex_id, p.title, p.journal_name,
+            SELECT p.publication_id, p.pmid, p.doi, p.openalex_id, \(publicationTitleSQL),
                    p.publication_date, p.publication_year,
-                   p.is_open_access, p.open_access_status, p.landing_page_url, p.open_access_url,
+                   p.is_open_access, p.open_access_status, \(publicationURLSQL),
                    p.enrichment_status,
                    tp.reference_type, tp.source_citation, tp.is_retracted, tp.retraction_count
               FROM trial_publication tp
@@ -1470,16 +1827,16 @@ actor TrialStore {
                 pmid: text(stmt, 1),
                 doi: text(stmt, 2),
                 openAlexID: text(stmt, 3),
-                title: text(stmt, 4),
-                journalName: text(stmt, 5),
+                title: publicationText(stmt, 4, compressedColumn: "title_z"),
+                journalName: publicationText(stmt, 5, compressedColumn: "journal_name_z"),
                 publicationDate: date(stmt, 6),
                 publicationYear: optionalInt(stmt, 7),
                 referenceType: text(stmt, 13) ?? "",
                 sourceCitation: text(stmt, 14),
                 isOpenAccess: optionalBool(stmt, 8),
                 openAccessStatus: text(stmt, 9),
-                landingPageURL: text(stmt, 10),
-                openAccessURL: text(stmt, 11),
+                landingPageURL: publicationText(stmt, 10, compressedColumn: "landing_page_url_z"),
+                openAccessURL: publicationText(stmt, 11, compressedColumn: "open_access_url_z"),
                 isRetracted: boolValue(stmt, 15),
                 retractionCount: Int(int(stmt, 16)),
                 enrichmentStatus: text(stmt, 12) ?? "citation_only"
@@ -1975,9 +2332,13 @@ actor TrialStore {
         return out
     }
 
-    /// Lead sponsors are not in `agg_dimension_count` — group on the fly (indexed
-    /// enough for a LIMIT 10 ranking on Analytics load).
+    /// Lead sponsors are not in `agg_dimension_count` — group on the fly. Raw
+    /// names, not `organisation` rows: the sponsor page these open counts raw
+    /// names, and the two rankings diverge below the top ~60. A full scan
+    /// without `trial(lead_sponsor_name, is_active)`, so cached per connection.
     func topLeadSponsors(activeOnly: Bool, limit: Int) -> [DimensionCount] {
+        let key = "\(activeOnly)-\(limit)"
+        if let cached = leadSponsorRankings[key] { return cached }
         let activeClause = activeOnly ? "AND is_active = 1" : ""
         let stmt = prepare("""
             SELECT lead_sponsor_name, COUNT(*) AS c
@@ -1985,14 +2346,17 @@ actor TrialStore {
              WHERE lead_sponsor_name IS NOT NULL AND lead_sponsor_name != ''
                \(activeClause)
              GROUP BY lead_sponsor_name
-             ORDER BY c DESC
+             ORDER BY c DESC, lead_sponsor_name
              LIMIT ?
             """, [.int(Int64(limit))])
         defer { sqlite3_finalize(stmt) }
         var out: [DimensionCount] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        var rc = sqlite3_step(stmt)
+        while rc == SQLITE_ROW {
             out.append(DimensionCount(value: text(stmt, 0) ?? "", count: Int(int(stmt, 1))))
+            rc = sqlite3_step(stmt)
         }
+        if rc == SQLITE_DONE { leadSponsorRankings[key] = out }
         return out
     }
 
@@ -2047,25 +2411,36 @@ actor TrialStore {
             }
             return out
         }
+        let key = String(limit)
+        if let cached = collaboratorRankings[key] { return cached }
+        // Count per id from active trial ids first (covering `idx_trial_active_update`
+        // + `trial_collaborator` PK), then name only the winners. Grouping the
+        // three-way join instead walked every collaborator link.
         let stmt = prepare("""
-            SELECT CAST(lc.collaborator_id AS TEXT), lc.name, COUNT(*) AS c
-              FROM trial_collaborator tc
-              JOIN trial t ON t.trial_id = tc.trial_id
-              JOIN lookup_collaborator lc ON lc.collaborator_id = tc.collaborator_id
-             WHERE t.is_active = 1
-             GROUP BY lc.collaborator_id
-             ORDER BY c DESC
+            SELECT CAST(lc.collaborator_id AS TEXT), lc.name, x.c
+              FROM (
+                    SELECT tc.collaborator_id AS cid, COUNT(*) AS c
+                      FROM trial t
+                      JOIN trial_collaborator tc ON tc.trial_id = t.trial_id
+                     WHERE t.is_active = 1
+                     GROUP BY tc.collaborator_id
+                   ) x
+              JOIN lookup_collaborator lc ON lc.collaborator_id = x.cid
+             ORDER BY x.c DESC, lc.name
              LIMIT ?
             """, [.int(Int64(limit))])
         defer { sqlite3_finalize(stmt) }
         var out: [DimensionCount] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        var rc = sqlite3_step(stmt)
+        while rc == SQLITE_ROW {
             out.append(DimensionCount(
                 value: text(stmt, 0) ?? "",
                 count: Int(int(stmt, 2)),
                 display: text(stmt, 1)
             ))
+            rc = sqlite3_step(stmt)
         }
+        if rc == SQLITE_DONE { collaboratorRankings[key] = out }
         return out
     }
 
@@ -2120,7 +2495,7 @@ actor TrialStore {
     /// Phase II/III preferred, larger enrolment and industry sponsor boosted.
     /// Caller applies diversity / 30-day no-repeat on the returned pool.
     func editorPickCandidates(poolLimit: Int = 80, excluding nctIds: Set<String> = []) -> [TrialSummary] {
-        let postedCutoff = Int64(Date().addingTimeInterval(-90 * 86_400).timeIntervalSince1970)
+        let postedCutoff = recentCutoff(days: 90)
         var clauses = [
             "trial.study_type = 'INTERVENTIONAL'",
             """
@@ -2192,7 +2567,7 @@ actor TrialStore {
     /// Counts for the Pulse “Recent activity” line. New = first posted; the
     /// status counts use last record update (registry never publishes change day).
     func pulseRecentActivity(withinDays: Int = 30) -> PulseRecentActivity {
-        let cutoff = Int64(Date().addingTimeInterval(-Double(withinDays) * 86_400).timeIntervalSince1970)
+        let cutoff = recentCutoff(days: withinDays)
         func count(_ sql: String, _ args: [SQLArg]) -> Int {
             let stmt = prepare(sql, args)
             defer { sqlite3_finalize(stmt) }
@@ -2349,7 +2724,7 @@ actor TrialStore {
     /// Recently updated studies in a terminal status via `idx_trial_status_update`.
     /// Registry only exposes record-update time, never status-change day.
     func pulseStatusWatch(status: String, withinDays: Int = 30, limit: Int = 5) -> [PulseStoppedTrial] {
-        let cutoff = Int64(Date().addingTimeInterval(-Double(withinDays) * 86_400).timeIntervalSince1970)
+        let cutoff = recentCutoff(days: withinDays)
         let precisionCol = usesDatePrecision ? ", date_precision" : ""
         let stmt = prepare("""
             SELECT nct_id, brief_title, overall_status, phase, primary_condition,
@@ -2390,12 +2765,41 @@ actor TrialStore {
 
     // MARK: - Nearby recruiting (geo)
 
-    /// Recruiting studies with at least one site inside `radiusMeters` of the user.
-    ///
-    /// Site coordinates live in packed `detail_z` (schema v2+), so this streams
-    /// candidate rows, inflates locations, and applies a haversine check. A
-    /// country hint (from reverse geocode) is applied when the filter has no
-    /// country of its own — that keeps a US scan around a few seconds.
+    /// One recruiting study inside `radiusMeters`. A miss falls back to the
+    /// most recently updated recruiting record. The search stays inside the
+    /// saved radius so Home does not sort every site in the country.
+    func patientRecruitingStudy(
+        filter: TrialFilter,
+        latitude: Double?,
+        longitude: Double?,
+        radiusMeters: Double
+    ) -> PatientStudyPick? {
+        var narrowed = applyStableIdentities(filter)
+        narrowed.status = "RECRUITING"
+        if let latitude, let longitude, radiusMeters > 0 {
+            let hits = nearbyRecruiting(
+                latitude: latitude,
+                longitude: longitude,
+                radiusMeters: radiusMeters,
+                filter: narrowed,
+                limit: 1
+            )
+            if let hit = hits.first {
+                return PatientStudyPick(
+                    trial: hit.trial,
+                    siteCity: hit.site.city,
+                    siteCountry: hit.site.country,
+                    distanceMeters: hit.distanceMeters,
+                    usedNearestSite: true
+                )
+            }
+        }
+        guard let trial = page(filter: narrowed, sort: .lastUpdatedDesc, after: nil, limit: 1).first else {
+            return nil
+        }
+        return PatientStudyPick(trial: trial, siteCity: nil, siteCountry: nil, distanceMeters: nil, usedNearestSite: false)
+    }
+
     func nearbyRecruiting(
         latitude: Double,
         longitude: Double,
@@ -2404,7 +2808,25 @@ actor TrialStore {
         countryHint: String? = nil,
         limit: Int = 200
     ) -> [NearbyTrial] {
-        guard radiusMeters > 0, limit > 0 else { return [] }
+        guard limit > 0 else { return [] }
+        return nearbyRecruitingResult(
+            latitude: latitude, longitude: longitude, radiusMeters: radiusMeters,
+            filter: filter, countryHint: countryHint, limit: limit
+        ).trials
+    }
+
+    /// The nearest `limit` studies plus how many matched inside the radius in total.
+    /// Ties in distance (many registry locations share a city-centre geocode) break
+    /// by most recently updated, then trial id.
+    func nearbyRecruitingResult(
+        latitude: Double,
+        longitude: Double,
+        radiusMeters: Double,
+        filter: TrialFilter,
+        countryHint: String? = nil,
+        limit: Int
+    ) -> (trials: [NearbyTrial], total: Int) {
+        guard radiusMeters > 0, limit >= 0 else { return ([], 0) }
 
         var f = filter
         f.status = "RECRUITING"
@@ -2432,53 +2854,226 @@ actor TrialStore {
         return countries.keys.first { $0.lowercased() == lowered }
     }
 
+    private struct NearbyCandidate {
+        let trialId: Int64
+        let lastUpdate: Int64
+        let site: TrialLocationInfo
+        let meters: Double
+    }
+
+    /// Locations of recruiting trials that the site box can miss: trials linked to
+    /// a site without coordinates, or with more locations than `trial_site` rows
+    /// (no facility, placeholder facility names, or no site rows at all).
+    private struct NearbyUnsitedLocations {
+        var trialIds: [Int64] = []
+        var latitudes: [Double] = []
+        var longitudes: [Double] = []
+    }
+
+    /// Candidates are trials with a geocoded site in a padded box around the
+    /// radius, plus unsited locations inside it; each candidate then gets the
+    /// same nearest-location check as a full scan, so the result set is identical
+    /// while only nearby rows are inflated.
     private func nearbyFromDetailBlob(
         latitude: Double, longitude: Double,
         radiusMeters: Double, filter: TrialFilter, limit: Int
-    ) -> [NearbyTrial] {
+    ) -> (trials: [NearbyTrial], total: Int) {
         let (whereSQL, args) = whereClause(filter)
-        let sql = """
-            SELECT \(summaryColumns("trial.")), trial.detail_z
+        let candidateSQL = """
+            SELECT trial.trial_id, trial.last_update_post_date, trial.detail_z
             FROM trial
             \(whereSQL)
             AND trial.detail_z IS NOT NULL
             """
-        let stmt = prepare(sql, args)
-        defer { sqlite3_finalize(stmt) }
+        var hits: [Int64: NearbyCandidate] = [:]
 
-        let dict = dictionaries["detail_z"]
-        let detailCol: Int32 = usesDatePrecision ? 15 : 14
-        var hits: [NearbyTrial] = []
+        if hasSites, filter.status == "RECRUITING", let unsited = unsitedRecruitingLocations() {
+            let box = Self.siteCandidateBox(latitude: latitude, longitude: longitude, radiusMeters: radiusMeters)
+            var boxSQL = "s.latitude IS NOT NULL AND s.longitude IS NOT NULL AND s.latitude BETWEEN ? AND ?"
+            var boxArgs: [SQLArg] = [.double(box.minLat), .double(box.maxLat)]
+            if let ranges = box.lonRanges {
+                boxSQL += " AND (" + ranges.map { _ in "s.longitude BETWEEN ? AND ?" }.joined(separator: " OR ") + ")"
+                for range in ranges { boxArgs.append(contentsOf: [.double(range.lower), .double(range.upper)]) }
+            }
+            let boxStmt = prepare("""
+                \(candidateSQL)
+                AND trial.trial_id IN (
+                    SELECT ts.trial_id FROM site s
+                    JOIN trial_site ts ON ts.site_id = s.site_id
+                    WHERE \(boxSQL)
+                )
+                """, args + boxArgs)
+            collectNearby(boxStmt, latitude: latitude, longitude: longitude,
+                          radiusMeters: radiusMeters, into: &hits)
+            sqlite3_finalize(boxStmt)
 
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            guard let blob = blob(stmt, detailCol),
-                  let data = Self.decompressData(blob, dictionary: dict),
-                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            else { continue }
-
-            let summary = summary(from: stmt)
-            guard let nearest = nearestSite(
-                in: root["l"] as? [[Any]] ?? [],
-                latitude: latitude, longitude: longitude, radiusMeters: radiusMeters
-            ) else { continue }
-
-            hits.append(NearbyTrial(
-                trial: summary,
-                site: nearest.site,
-                distanceMeters: nearest.meters,
-                matchScore: nil
-            ))
+            var extra = Set<Int64>()
+            for i in unsited.trialIds.indices {
+                let id = unsited.trialIds[i]
+                let lat = unsited.latitudes[i]
+                guard hits[id] == nil, !extra.contains(id),
+                      lat >= box.minLat, lat <= box.maxLat,
+                      NearbyDistance.meters(from: latitude, lon1: longitude,
+                                            to: lat, lon2: unsited.longitudes[i]) <= radiusMeters
+                else { continue }
+                extra.insert(id)
+            }
+            let extraIds = Array(extra)
+            for start in stride(from: 0, to: extraIds.count, by: 500) {
+                let chunk = extraIds[start..<min(start + 500, extraIds.count)]
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                let stmt = prepare("\(candidateSQL) AND trial.trial_id IN (\(placeholders))",
+                                   args + chunk.map { SQLArg.int($0) })
+                collectNearby(stmt, latitude: latitude, longitude: longitude,
+                              radiusMeters: radiusMeters, into: &hits)
+                sqlite3_finalize(stmt)
+            }
+        } else {
+            let stmt = prepare(candidateSQL, args)
+            collectNearby(stmt, latitude: latitude, longitude: longitude,
+                          radiusMeters: radiusMeters, into: &hits)
+            sqlite3_finalize(stmt)
         }
 
-        hits.sort { $0.distanceMeters < $1.distanceMeters }
-        if hits.count > limit { hits = Array(hits.prefix(limit)) }
-        return hits
+        let ranked = hits.values.sorted {
+            if $0.meters != $1.meters { return $0.meters < $1.meters }
+            if $0.lastUpdate != $1.lastUpdate { return $0.lastUpdate > $1.lastUpdate }
+            return $0.trialId > $1.trialId
+        }
+        let top = ranked.prefix(limit)
+        let summaries = summariesById(top.map(\.trialId))
+        let trials = top.compactMap { candidate -> NearbyTrial? in
+            guard let summary = summaries[candidate.trialId] else { return nil }
+            return NearbyTrial(trial: summary, site: candidate.site,
+                               distanceMeters: candidate.meters, matchScore: nil)
+        }
+        return (trials, ranked.count)
+    }
+
+    /// Reads `trial_id`, `last_update_post_date`, `detail_z` rows and keeps each
+    /// trial's nearest location inside the radius.
+    private func collectNearby(
+        _ stmt: OpaquePointer?, latitude: Double, longitude: Double,
+        radiusMeters: Double, into hits: inout [Int64: NearbyCandidate]
+    ) {
+        let dict = dictionaries["detail_z"]
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let trialId = int(stmt, 0)
+            guard hits[trialId] == nil,
+                  let blob = blob(stmt, 2),
+                  let data = Self.decompressData(blob, dictionary: dict),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let nearest = nearestSite(
+                    in: root["l"] as? [[Any]] ?? [],
+                    latitude: latitude, longitude: longitude, radiusMeters: radiusMeters
+                  )
+            else { continue }
+            hits[trialId] = NearbyCandidate(trialId: trialId, lastUpdate: int(stmt, 1),
+                                            site: nearest.site, meters: nearest.meters)
+        }
+    }
+
+    private func summariesById(_ ids: [Int64]) -> [Int64: TrialSummary] {
+        var out: [Int64: TrialSummary] = [:]
+        for start in stride(from: 0, to: ids.count, by: 500) {
+            let chunk = ids[start..<min(start + 500, ids.count)]
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+            let stmt = prepare("""
+                SELECT \(summaryColumns("trial.")) FROM trial
+                WHERE trial.trial_id IN (\(placeholders))
+                """, chunk.map { .int($0) })
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let row = summary(from: stmt)
+                out[row.trialId] = row
+            }
+            sqlite3_finalize(stmt)
+        }
+        return out
+    }
+
+    /// Built once per connection (~9.5k trials / ~280k points on the 2026-11 file).
+    /// `nil` when interrupted, so a partial index is never cached or used.
+    private func unsitedRecruitingLocations() -> NearbyUnsitedLocations? {
+        if let cached = nearbyUnsitedLocations { return cached }
+        // One grouped pass over trial_site. A per-trial COUNT here took several
+        // seconds and ran before Home could show its first nearby card.
+        let stmt = prepare("""
+            SELECT trial.trial_id, trial.detail_z FROM trial
+             WHERE trial.overall_status = 'RECRUITING' AND trial.detail_z IS NOT NULL
+               AND trial.trial_id IN (
+                    SELECT t.trial_id
+                      FROM trial t
+                      LEFT JOIN (
+                            SELECT trial_id, COUNT(*) AS n
+                              FROM trial_site
+                             GROUP BY trial_id
+                      ) c ON c.trial_id = t.trial_id
+                     WHERE t.overall_status = 'RECRUITING'
+                       AND t.location_count > COALESCE(c.n, 0)
+                    UNION
+                    SELECT t.trial_id
+                      FROM trial t
+                      JOIN trial_site ts ON ts.trial_id = t.trial_id
+                      JOIN site s ON s.site_id = ts.site_id
+                     WHERE t.overall_status = 'RECRUITING'
+                       AND (s.latitude IS NULL OR s.longitude IS NULL)
+               )
+            """)
+        defer { sqlite3_finalize(stmt) }
+        let dict = dictionaries["detail_z"]
+        var index = NearbyUnsitedLocations()
+        var rc = sqlite3_step(stmt)
+        while rc == SQLITE_ROW {
+            let trialId = int(stmt, 0)
+            if let blob = blob(stmt, 1),
+               let data = Self.decompressData(blob, dictionary: dict),
+               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                for row in root["l"] as? [[Any]] ?? [] {
+                    guard let lat = Self.jsonNumber(row, 6),
+                          let lon = Self.jsonNumber(row, 7),
+                          Self.isValidCoordinate(lat: lat, lon: lon)
+                    else { continue }
+                    index.trialIds.append(trialId)
+                    index.latitudes.append(lat)
+                    index.longitudes.append(lon)
+                }
+            }
+            rc = sqlite3_step(stmt)
+        }
+        guard rc == SQLITE_DONE else { return nil }
+        nearbyUnsitedLocations = index
+        return index
+    }
+
+    /// Lat/lon ranges holding every geocoded site that can serve a location within
+    /// the radius: the spherical cap's exact bounds plus 0.21°. The generator only
+    /// stores site coordinates when all of the site's locations agree within 0.2°
+    /// per axis — widening that rule requires widening this pad.
+    private static func siteCandidateBox(
+        latitude: Double, longitude: Double, radiusMeters: Double
+    ) -> (minLat: Double, maxLat: Double, lonRanges: [(lower: Double, upper: Double)]?) {
+        let pad = 0.21
+        let angular = radiusMeters / 6_371_000.0
+        let dLat = angular * 180 / .pi
+        let minLat = max(-90, latitude - dLat - pad)
+        let maxLat = min(90, latitude + dLat + pad)
+        // A cap containing a pole spans every longitude.
+        guard abs(latitude) + dLat < 90 else { return (minLat, maxLat, nil) }
+        let s = sin(angular) / cos(latitude * .pi / 180)
+        guard s < 1 else { return (minLat, maxLat, nil) }
+        let dLon = asin(s) * 180 / .pi + pad
+        guard dLon < 180 else { return (minLat, maxLat, nil) }
+        let lower = longitude - dLon
+        let upper = longitude + dLon
+        if lower < -180 { return (minLat, maxLat, [(lower + 360, 180), (-180, upper)]) }
+        if upper > 180 { return (minLat, maxLat, [(lower, 180), (-180, upper - 360)]) }
+        return (minLat, maxLat, [(lower, upper)])
     }
 
     private func nearbyFromLocationTable(
         latitude: Double, longitude: Double,
         radiusMeters: Double, filter: TrialFilter, limit: Int
-    ) -> [NearbyTrial] {
+    ) -> (trials: [NearbyTrial], total: Int) {
         let latDelta = radiusMeters / 111_320.0
         let cosLat = max(0.01, cos(latitude * .pi / 180))
         let lonDelta = radiusMeters / (111_320.0 * cosLat)
@@ -2536,8 +3131,9 @@ actor TrialStore {
 
         var hits = Array(bestByTrial.values)
         hits.sort { $0.distanceMeters < $1.distanceMeters }
+        let total = hits.count
         if hits.count > limit { hits = Array(hits.prefix(limit)) }
-        return hits
+        return (hits, total)
     }
 
     private func nearestSite(
@@ -2656,19 +3252,465 @@ actor TrialStore {
         return searchOrganisationsV9(trimmed, category: category, limit: limit)
     }
 
+    // MARK: - Stable organisation / site identity
+
+    func persistentOrganisationKey(for ref: OrganisationRef) -> String {
+        switch ref {
+        case .organisation(let id):
+            return organisationIdentity(id: id)?.persistentKey ?? ref.identityKey
+        case .collaborator(let id):
+            if let ident = organisationIdentity(collaboratorId: id) {
+                return ident.persistentKey
+            }
+            return ref.identityKey
+        case .named, .leadSponsor, .unresolved:
+            return ref.identityKey
+        }
+    }
+
+    func persistentSiteKey(for ref: SiteRef) -> String {
+        switch ref {
+        case .site(let id):
+            return siteIdentity(id: id)?.persistentKey ?? ref.identityKey
+        case .named, .raw, .unresolved:
+            return ref.identityKey
+        }
+    }
+
+    /// Copies the current row's natural key onto a filter that only has a row id.
+    /// Safe for a filter the user just built. Not safe for a filter saved against an older file.
+    func stabilize(_ filter: TrialFilter) -> TrialFilter {
+        var f = applyStableIdentities(filter)
+        if f.organisationCanonicalName == nil,
+           let id = Self.positiveId(f.organisationId),
+           let ident = organisationIdentity(id: id) {
+            f.organisationCanonicalName = ident.canonicalName
+            f.organisationClass = ident.organisationClass
+        }
+        if f.siteCanonicalName == nil,
+           let id = Self.positiveId(f.siteId),
+           let ident = siteIdentity(id: id) {
+            f.siteCanonicalName = ident.canonicalName
+            f.siteCity = ident.city
+            f.siteCountry = ident.country
+        }
+        if f.collaboratorIdentities.isEmpty, !f.collaborators.isEmpty {
+            let ids = f.collaborators.compactMap(Int64.init)
+            let keys = collaboratorIdentityKeys(ids: ids)
+            if keys.count == ids.count { f.collaboratorIdentities = keys }
+        }
+        return f
+    }
+
+    /// Rewrites a stored `org:` / `collab:` key. `nil` means the key is already durable.
+    /// `formerId` is set when the old number can be trusted as "this is who it was",
+    /// which is only true when the stored display name still identifies one organisation.
+    func repairedOrganisationKey(
+        legacyKey: String,
+        displayName: String
+    ) -> (key: String, formerId: Int64?, identity: OrganisationStableIdentity?)? {
+        guard let ref = OrganisationRef.parse(identityKey: legacyKey) else { return nil }
+        switch ref {
+        case .named, .leadSponsor, .unresolved:
+            return nil
+        case .organisation(let id):
+            let repaired = repairOrganisationId(id, displayName: displayName)
+            return (repaired.key, id, repaired.identity)
+        case .collaborator(let id):
+            let repaired = repairCollaboratorId(id, displayName: displayName)
+            return (repaired.key, nil, repaired.identity)
+        }
+    }
+
+    func repairedSiteKey(
+        legacyKey: String,
+        displayName: String
+    ) -> (key: String, formerId: Int64?, identity: SiteStableIdentity?)? {
+        guard let ref = SiteRef.parse(identityKey: legacyKey) else { return nil }
+        switch ref {
+        case .named, .raw, .unresolved:
+            return nil
+        case .site(let id):
+            let repaired = repairSiteId(id, displayName: displayName)
+            return (repaired.key, id, repaired.identity)
+        }
+    }
+
+    /// Reattach an organisation or site scope when we can prove who it was.
+    /// Otherwise drop that scope and keep the rest of the filter.
+    func repairedSearchFilter(
+        _ filter: TrialFilter,
+        title: String,
+        organisationHints: [Int64: OrganisationStableIdentity],
+        siteHints: [Int64: SiteStableIdentity]
+    ) -> TrialFilter {
+        var f = filter
+        if f.organisationCanonicalName == nil, let raw = f.organisationId, let id = Int64(raw) {
+            if let hinted = organisationHints[id] {
+                f.organisationCanonicalName = hinted.canonicalName
+                f.organisationClass = hinted.organisationClass
+            } else if let ident = organisationIdentity(id: id),
+                      Self.title(title, containsPhrase: ident.displayName) {
+                f.organisationCanonicalName = ident.canonicalName
+                f.organisationClass = ident.organisationClass
+            } else if let winner = bestOrganisation(in: title) {
+                f.organisationCanonicalName = winner.canonicalName
+                f.organisationClass = winner.organisationClass
+            } else {
+                f.organisationId = nil
+                f.organisationRole = nil
+            }
+        }
+        if f.organisationCanonicalName != nil {
+            f.organisationId = nil
+        }
+
+        if f.siteCanonicalName == nil, f.siteKey == nil, let raw = f.siteId, let id = Int64(raw) {
+            if let hinted = siteHints[id] {
+                f.siteCanonicalName = hinted.canonicalName
+                f.siteCity = hinted.city
+                f.siteCountry = hinted.country
+            } else if let ident = siteIdentity(id: id),
+                      Self.title(title, containsPhrase: ident.displayName) {
+                f.siteCanonicalName = ident.canonicalName
+                f.siteCity = ident.city
+                f.siteCountry = ident.country
+            } else if let winner = bestSite(in: title) {
+                f.siteCanonicalName = winner.canonicalName
+                f.siteCity = winner.city
+                f.siteCountry = winner.country
+            } else {
+                f.siteId = nil
+            }
+        }
+        if f.siteCanonicalName != nil {
+            f.siteId = nil
+        }
+
+        if f.collaboratorIdentities.isEmpty, !f.collaborators.isEmpty {
+            let ids = f.collaborators.compactMap(Int64.init)
+            let rows = collaboratorRows(ids: ids)
+            let confirmed = !rows.isEmpty && rows.count == ids.count
+                && rows.allSatisfy { Self.title(title, containsPhrase: $0.name) }
+            if confirmed {
+                f.collaboratorIdentities = rows.map { Self.collaboratorKey(name: $0.name, agencyClass: $0.agencyClass) }
+            }
+            f.collaborators = []
+        }
+        return f
+    }
+
+    private func repairOrganisationId(
+        _ id: Int64,
+        displayName: String
+    ) -> (key: String, identity: OrganisationStableIdentity?) {
+        if let ident = organisationIdentity(id: id), Self.namesMatch(ident.displayName, displayName) {
+            return (ident.persistentKey, ident)
+        }
+        let matches = organisationIdentities(matchingDisplayName: displayName)
+        if matches.count == 1, let only = matches.first {
+            return (only.persistentKey, only)
+        }
+        let label = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shown = label.isEmpty ? "Organisation" : label
+        return (OrganisationRef.unresolved(shown).identityKey, nil)
+    }
+
+    private func repairCollaboratorId(
+        _ id: Int64,
+        displayName: String
+    ) -> (key: String, identity: OrganisationStableIdentity?) {
+        if let row = collaboratorRows(ids: [id]).first, Self.namesMatch(row.name, displayName),
+           let ident = organisationIdentity(collaboratorId: id) {
+            return (ident.persistentKey, ident)
+        }
+        let matches = organisationIdentities(matchingDisplayName: displayName)
+        if matches.count == 1, let only = matches.first {
+            return (only.persistentKey, only)
+        }
+        let label = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shown = label.isEmpty ? "Organisation" : label
+        return (OrganisationRef.unresolved(shown).identityKey, nil)
+    }
+
+    private func repairSiteId(
+        _ id: Int64,
+        displayName: String
+    ) -> (key: String, identity: SiteStableIdentity?) {
+        if let ident = siteIdentity(id: id), Self.namesMatch(ident.displayName, displayName) {
+            return (ident.persistentKey, ident)
+        }
+        let matches = siteIdentities(matchingDisplayName: displayName)
+        if matches.count == 1, let only = matches.first {
+            return (only.persistentKey, only)
+        }
+        let label = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shown = label.isEmpty ? "Site" : label
+        return (SiteRef.unresolved(shown).identityKey, nil)
+    }
+
+    private func bestOrganisation(in title: String) -> OrganisationStableIdentity? {
+        let rows = organisationsMentioned(in: title).filter { Self.title(title, containsPhrase: $0.displayName) }
+        return Self.longestUnique(rows, name: \.displayName)
+    }
+
+    private func bestSite(in title: String) -> SiteStableIdentity? {
+        let rows = sitesMentioned(in: title).filter { Self.title(title, containsPhrase: $0.displayName) }
+        return Self.longestUnique(rows, name: \.displayName)
+    }
+
+    func organisationIdentity(id: Int64) -> OrganisationStableIdentity? {
+        guard hasOrganisations, id > 0 else { return nil }
+        let stmt = prepare("""
+            SELECT canonical_name, display_name, organisation_class
+            FROM organisation WHERE organisation_id = ? LIMIT 1
+            """, [.int(id)])
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return OrganisationStableIdentity(
+            canonicalName: text(stmt, 0) ?? "",
+            organisationClass: text(stmt, 2) ?? "",
+            displayName: text(stmt, 1) ?? ""
+        )
+    }
+
+    private func organisationIdentity(collaboratorId: Int64) -> OrganisationStableIdentity? {
+        guard hasOrganisations, tableExists("organisation_collaborator_map") else { return nil }
+        let stmt = prepare("""
+            SELECT o.canonical_name, o.display_name, o.organisation_class
+            FROM organisation_collaborator_map m
+            JOIN organisation o ON o.organisation_id = m.organisation_id
+            WHERE m.collaborator_id = ? LIMIT 1
+            """, [.int(collaboratorId)])
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return OrganisationStableIdentity(
+            canonicalName: text(stmt, 0) ?? "",
+            organisationClass: text(stmt, 2) ?? "",
+            displayName: text(stmt, 1) ?? ""
+        )
+    }
+
+    private func organisationIdentities(matchingDisplayName name: String) -> [OrganisationStableIdentity] {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard hasOrganisations, !trimmed.isEmpty else { return [] }
+        let stmt = prepare("""
+            SELECT canonical_name, display_name, organisation_class
+            FROM organisation
+            WHERE lower(display_name) = lower(?)
+            """, [.text(trimmed)])
+        defer { sqlite3_finalize(stmt) }
+        return readOrganisationIdentities(stmt)
+    }
+
+    private func organisationsMentioned(in title: String) -> [OrganisationStableIdentity] {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard hasOrganisations, trimmed.count >= 5 else { return [] }
+        let stmt = prepare("""
+            SELECT canonical_name, display_name, organisation_class
+            FROM organisation
+            WHERE length(display_name) >= 5
+              AND instr(lower(?), lower(display_name)) > 0
+            ORDER BY length(display_name) DESC
+            LIMIT 20
+            """, [.text(trimmed)])
+        defer { sqlite3_finalize(stmt) }
+        return readOrganisationIdentities(stmt)
+    }
+
+    private func readOrganisationIdentities(_ stmt: OpaquePointer?) -> [OrganisationStableIdentity] {
+        var out: [OrganisationStableIdentity] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let canonical = text(stmt, 0) ?? ""
+            guard !canonical.isEmpty else { continue }
+            out.append(OrganisationStableIdentity(
+                canonicalName: canonical,
+                organisationClass: text(stmt, 2) ?? "",
+                displayName: text(stmt, 1) ?? canonical
+            ))
+        }
+        return out
+    }
+
+    private func organisationId(canonicalName: String, organisationClass: String) -> Int64? {
+        guard hasOrganisations, !canonicalName.isEmpty else { return nil }
+        let stmt = prepare("""
+            SELECT organisation_id FROM organisation
+            WHERE canonical_name = ? AND organisation_class = ?
+            LIMIT 1
+            """, [.text(canonicalName), .text(organisationClass)])
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        let id = int(stmt, 0)
+        return id > 0 ? id : nil
+    }
+
+    func siteIdentity(id: Int64) -> SiteStableIdentity? {
+        guard hasSites, id > 0 else { return nil }
+        let stmt = prepare("""
+            SELECT canonical_name, display_name, city, country
+            FROM site WHERE site_id = ? LIMIT 1
+            """, [.int(id)])
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return SiteStableIdentity(
+            canonicalName: text(stmt, 0) ?? "",
+            displayName: text(stmt, 1) ?? "",
+            city: text(stmt, 2) ?? "",
+            country: text(stmt, 3) ?? ""
+        )
+    }
+
+    private func siteIdentities(matchingDisplayName name: String) -> [SiteStableIdentity] {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard hasSites, !trimmed.isEmpty else { return [] }
+        let stmt = prepare("""
+            SELECT canonical_name, display_name, city, country
+            FROM site
+            WHERE lower(display_name) = lower(?)
+            """, [.text(trimmed)])
+        defer { sqlite3_finalize(stmt) }
+        return readSiteIdentities(stmt)
+    }
+
+    private func sitesMentioned(in title: String) -> [SiteStableIdentity] {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard hasSites, trimmed.count >= 5 else { return [] }
+        let stmt = prepare("""
+            SELECT canonical_name, display_name, city, country
+            FROM site
+            WHERE length(display_name) >= 5
+              AND instr(lower(?), lower(display_name)) > 0
+            ORDER BY length(display_name) DESC
+            LIMIT 20
+            """, [.text(trimmed)])
+        defer { sqlite3_finalize(stmt) }
+        return readSiteIdentities(stmt)
+    }
+
+    private func readSiteIdentities(_ stmt: OpaquePointer?) -> [SiteStableIdentity] {
+        var out: [SiteStableIdentity] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let canonical = text(stmt, 0) ?? ""
+            guard !canonical.isEmpty else { continue }
+            out.append(SiteStableIdentity(
+                canonicalName: canonical,
+                displayName: text(stmt, 1) ?? canonical,
+                city: text(stmt, 2) ?? "",
+                country: text(stmt, 3) ?? ""
+            ))
+        }
+        return out
+    }
+
+    private func siteId(canonicalName: String, city: String, country: String) -> Int64? {
+        guard hasSites, !canonicalName.isEmpty else { return nil }
+        let stmt = prepare("""
+            SELECT site_id FROM site
+            WHERE canonical_name = ? AND city = ? AND country = ?
+            LIMIT 1
+            """, [.text(canonicalName), .text(city), .text(country)])
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        let id = int(stmt, 0)
+        return id > 0 ? id : nil
+    }
+
+    private func collaboratorId(name: String, agencyClass: String) -> Int64? {
+        guard hasCollaborators, !name.isEmpty else { return nil }
+        let stmt = prepare("""
+            SELECT collaborator_id FROM lookup_collaborator
+            WHERE name = ? AND agency_class = ?
+            LIMIT 1
+            """, [.text(name), .text(agencyClass)])
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        let id = int(stmt, 0)
+        return id > 0 ? id : nil
+    }
+
+    private func collaboratorIdentityKeys(ids: [Int64]) -> [String] {
+        collaboratorRows(ids: ids).map { Self.collaboratorKey(name: $0.name, agencyClass: $0.agencyClass) }
+    }
+
+    private func collaboratorRows(ids: [Int64]) -> [(name: String, agencyClass: String)] {
+        guard hasCollaborators, !ids.isEmpty else { return [] }
+        var out: [(name: String, agencyClass: String)] = []
+        for id in ids {
+            let stmt = prepare("""
+                SELECT name, agency_class FROM lookup_collaborator
+                WHERE collaborator_id = ? LIMIT 1
+                """, [.int(id)])
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_step(stmt) == SQLITE_ROW, let name = text(stmt, 0), !name.isEmpty else { continue }
+            out.append((name, text(stmt, 1) ?? ""))
+        }
+        return out
+    }
+
+    private static func collaboratorKey(name: String, agencyClass: String) -> String {
+        "\(name)\u{1e}\(agencyClass)"
+    }
+
+    private static func positiveId(_ raw: String?) -> Int64? {
+        guard let raw, let id = Int64(raw), id > 0 else { return nil }
+        return id
+    }
+
+    private static func namesMatch(_ a: String, _ b: String) -> Bool {
+        a.trimmingCharacters(in: .whitespacesAndNewlines)
+            .caseInsensitiveCompare(b.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame
+    }
+
+    private static func title(_ title: String, containsPhrase phrase: String) -> Bool {
+        let needle = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard needle.count >= 5 else { return false }
+        let hay = title.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+        let pin = needle.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+        guard let range = hay.range(of: pin) else { return false }
+        let beforeOK: Bool = {
+            guard range.lowerBound > hay.startIndex else { return true }
+            let prev = hay[hay.index(before: range.lowerBound)]
+            return !prev.isLetter && !prev.isNumber
+        }()
+        let afterOK: Bool = {
+            guard range.upperBound < hay.endIndex else { return true }
+            return !hay[range.upperBound].isLetter && !hay[range.upperBound].isNumber
+        }()
+        return beforeOK && afterOK
+    }
+
+    private static func longestUnique<T>(_ rows: [T], name: (T) -> String) -> T? {
+        let sorted = rows.sorted { name($0).count > name($1).count }
+        guard let first = sorted.first else { return nil }
+        if sorted.count == 1 { return first }
+        if name(first).count > name(sorted[1]).count { return first }
+        return nil
+    }
+
     func organisationDetail(ref: OrganisationRef) -> OrganisationDetail? {
         switch ref {
         case .organisation(let id):
             return hasOrganisations ? organisationDetailV10(id: id) : nil
+        case .named(let name, let klass):
+            guard let id = organisationId(canonicalName: name, organisationClass: klass) else { return nil }
+            return organisationDetail(ref: .organisation(id))
         case .leadSponsor(let name):
             return organisationDetailLeadV9(name: name)
         case .collaborator(let id):
             return organisationDetailCollaboratorV9(id: id)
+        case .unresolved:
+            return nil
         }
     }
 
     func organisationTopConditions(ref: OrganisationRef, limit: Int) -> [OrganisationConditionCount] {
         switch ref {
+        case .named(let name, let klass):
+            guard let id = organisationId(canonicalName: name, organisationClass: klass) else { return [] }
+            return organisationTopConditions(ref: .organisation(id), limit: limit)
+        case .unresolved:
+            return []
         case .organisation(let id):
             guard hasOrganisations, tableExists("organisation_condition") else { return [] }
             let stmt = prepare("""
@@ -2711,6 +3753,11 @@ actor TrialStore {
     func organisationUniqueSiteCount(ref: OrganisationRef) -> Int? {
         guard hasSites else { return nil }
         switch ref {
+        case .named(let name, let klass):
+            guard let id = organisationId(canonicalName: name, organisationClass: klass) else { return nil }
+            return organisationUniqueSiteCount(ref: .organisation(id))
+        case .unresolved:
+            return nil
         case .organisation(let id):
             let stmt = prepare("""
                 SELECT COUNT(DISTINCT ts.site_id)
@@ -2747,6 +3794,11 @@ actor TrialStore {
 
     func organisationCountries(ref: OrganisationRef, limit: Int) -> [OrganisationCountryCount] {
         switch ref {
+        case .named(let name, let klass):
+            guard let id = organisationId(canonicalName: name, organisationClass: klass) else { return [] }
+            return organisationCountries(ref: .organisation(id), limit: limit)
+        case .unresolved:
+            return []
         case .organisation(let id):
             guard hasOrganisations, tableExists("organisation_country") else { return [] }
             let stmt = prepare("""
@@ -2833,10 +3885,24 @@ actor TrialStore {
         switch ref {
         case .organisation(let id):
             f.organisationId = String(id)
+            if let ident = organisationIdentity(id: id) {
+                f.organisationCanonicalName = ident.canonicalName
+                f.organisationClass = ident.organisationClass
+            }
+        case .named(let name, let klass):
+            f.organisationCanonicalName = name
+            f.organisationClass = klass
+            if let id = organisationId(canonicalName: name, organisationClass: klass) {
+                f.organisationId = String(id)
+            } else {
+                f.organisationId = "-1"
+            }
         case .leadSponsor(let name):
             f.leadSponsor = name
         case .collaborator(let id):
             f.collaborators = [String(id)]
+        case .unresolved:
+            f.organisationId = "-1"
         }
         return f
     }
@@ -2957,16 +4023,19 @@ actor TrialStore {
                    country_count, site_count, results_available_count,
                    first_posted_year, most_recent_update_date,
                    new_trial_count_30d, recruiting_trial_count_30d,
-                   recently_updated_completed_count_30d, recently_updated_terminated_count_30d
+                   recently_updated_completed_count_30d, recently_updated_terminated_count_30d,
+                   canonical_name
             FROM organisation WHERE organisation_id = ? LIMIT 1
             """, [.int(id)])
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_step(stmt) == SQLITE_ROW,
-              let summary = unifiedOrganisationSummary(
+              var summary = unifiedOrganisationSummary(
                 from: stmt,
                 activeTrialCount: activeOrganisationTrialCountV10(id: id)
               ) else { return nil }
+        summary.canonicalName = text(stmt, 23)
         let pubCounts = organisationPublicationCountsV10(id: id)
+        let activity = organisationRecentActivityV10(id: id)
         return OrganisationDetail(
             summary: summary,
             leadSponsorTrialCount: Int(int(stmt, 6)),
@@ -2982,14 +4051,43 @@ actor TrialStore {
             resultsAvailableCount: Int(int(stmt, 16)),
             firstPostedYear: optionalInt(stmt, 17),
             mostRecentUpdateDate: date(stmt, 18),
-            newTrialCount30d: Int(int(stmt, 19)),
-            recentlyUpdatedRecruitingCount30d: Int(int(stmt, 20)),
-            recentlyUpdatedCompletedCount30d: Int(int(stmt, 21)),
-            recentlyUpdatedTerminatedCount30d: Int(int(stmt, 22)),
+            newTrialCount30d: activity.new,
+            recentlyUpdatedRecruitingCount30d: activity.recruiting,
+            recentlyUpdatedCompletedCount30d: activity.completed,
+            recentlyUpdatedTerminatedCount30d: activity.terminated,
             headquarters: organisationHeadquartersV10(id: id),
             linkedPublicationCount: pubCounts.linked,
             openAccessPublicationCount: pubCounts.openAccess
         )
+    }
+
+    /// Live 30-day activity with the predicates the activity tiles open (any role,
+    /// snapshot-anchored window). The generator's `*_30d` columns end at build time,
+    /// so the tile and its list disagreed.
+    private func organisationRecentActivityV10(id: Int64) -> (new: Int, recruiting: Int, completed: Int, terminated: Int) {
+        let cutoff = recentCutoff(days: 30)
+        // `+trial.trial_id` keeps the planner on the covering date index: the
+        // window holds a few thousand trials, a large organisation far more.
+        let orgTrials = "+trial.trial_id IN (SELECT tor.trial_id FROM trial_organisation tor WHERE tor.organisation_id = ?)"
+        let newStmt = prepare("""
+            SELECT COUNT(*) FROM trial
+             WHERE trial.first_posted_date >= ? AND \(orgTrials)
+            """, [.int(cutoff), .int(id)])
+        defer { sqlite3_finalize(newStmt) }
+        let newCount = sqlite3_step(newStmt) == SQLITE_ROW ? Int(int(newStmt, 0)) : 0
+
+        let statusStmt = prepare("""
+            SELECT trial.overall_status, COUNT(*) FROM trial
+             WHERE trial.overall_status IN ('RECRUITING', 'COMPLETED', 'TERMINATED')
+               AND trial.last_update_post_date >= ? AND \(orgTrials)
+             GROUP BY trial.overall_status
+            """, [.int(cutoff), .int(id)])
+        defer { sqlite3_finalize(statusStmt) }
+        var byStatus: [String: Int] = [:]
+        while sqlite3_step(statusStmt) == SQLITE_ROW {
+            if let status = text(statusStmt, 0) { byStatus[status] = Int(int(statusStmt, 1)) }
+        }
+        return (newCount, byStatus["RECRUITING"] ?? 0, byStatus["COMPLETED"] ?? 0, byStatus["TERMINATED"] ?? 0)
     }
 
     private func organisationPublicationCountsV10(id: Int64) -> (linked: Int, openAccess: Int) {
@@ -3008,9 +4106,9 @@ actor TrialStore {
     func organisationRecentPublications(ref: OrganisationRef, limit: Int = 8) -> [TrialPublication] {
         guard hasPublications, let organisationId = resolvedOrganisationId(for: ref) else { return [] }
         let stmt = prepare("""
-            SELECT p.publication_id, p.pmid, p.doi, p.openalex_id, p.title, p.journal_name,
+            SELECT p.publication_id, p.pmid, p.doi, p.openalex_id, \(publicationTitleSQL),
                    p.publication_date, p.publication_year,
-                   p.is_open_access, p.open_access_status, p.landing_page_url, p.open_access_url,
+                   p.is_open_access, p.open_access_status, \(publicationURLSQL),
                    p.enrichment_status,
                    MAX(tp.source_citation),
                    MAX(CASE WHEN tp.is_retracted = 1 THEN 1 ELSE 0 END),
@@ -3032,16 +4130,16 @@ actor TrialStore {
                 pmid: text(stmt, 1),
                 doi: text(stmt, 2),
                 openAlexID: text(stmt, 3),
-                title: text(stmt, 4),
-                journalName: text(stmt, 5),
+                title: publicationText(stmt, 4, compressedColumn: "title_z"),
+                journalName: publicationText(stmt, 5, compressedColumn: "journal_name_z"),
                 publicationDate: date(stmt, 6),
                 publicationYear: optionalInt(stmt, 7),
                 referenceType: "",
                 sourceCitation: text(stmt, 13),
                 isOpenAccess: optionalBool(stmt, 8),
                 openAccessStatus: text(stmt, 9),
-                landingPageURL: text(stmt, 10),
-                openAccessURL: text(stmt, 11),
+                landingPageURL: publicationText(stmt, 10, compressedColumn: "landing_page_url_z"),
+                openAccessURL: publicationText(stmt, 11, compressedColumn: "open_access_url_z"),
                 isRetracted: boolValue(stmt, 14),
                 retractionCount: Int(int(stmt, 15)),
                 enrichmentStatus: text(stmt, 12) ?? "citation_only"
@@ -3056,6 +4154,10 @@ actor TrialStore {
         switch ref {
         case .organisation(let id):
             return id
+        case .named(let name, let klass):
+            return organisationId(canonicalName: name, organisationClass: klass)
+        case .unresolved:
+            return nil
         case .collaborator(let collaboratorId):
             guard tableExists("organisation_collaborator_map") else { return nil }
             let stmt = prepare("""
@@ -3263,7 +4365,7 @@ actor TrialStore {
     }
 
     private func organisationDetailLeadV9(name: String) -> OrganisationDetail? {
-        let cutoff = Int64(Date().addingTimeInterval(-30 * 86_400).timeIntervalSince1970)
+        let cutoff = recentCutoff(days: 30)
         let stmt = prepare("""
             SELECT
                 COALESCE(MAX(lead_sponsor_class), ''),
@@ -3272,8 +4374,8 @@ actor TrialStore {
                 SUM(CASE WHEN overall_status = 'COMPLETED' THEN 1 ELSE 0 END),
                 SUM(CASE WHEN overall_status = 'TERMINATED' THEN 1 ELSE 0 END),
                 SUM(CASE WHEN phase IN ('PHASE1','EARLY_PHASE1') THEN 1 ELSE 0 END),
-                SUM(CASE WHEN phase IN ('PHASE2','PHASE1/PHASE2') THEN 1 ELSE 0 END),
-                SUM(CASE WHEN phase IN ('PHASE3','PHASE2/PHASE3') THEN 1 ELSE 0 END),
+                SUM(CASE WHEN phase IN ('PHASE2','PHASE1_PHASE2') THEN 1 ELSE 0 END),
+                SUM(CASE WHEN phase IN ('PHASE3','PHASE2_PHASE3') THEN 1 ELSE 0 END),
                 SUM(CASE WHEN phase = 'PHASE4' THEN 1 ELSE 0 END),
                 SUM(CASE WHEN has_results = 1 THEN 1 ELSE 0 END),
                 SUM(location_count),
@@ -3344,7 +4446,7 @@ actor TrialStore {
 
     private func organisationDetailCollaboratorV9(id: Int64) -> OrganisationDetail? {
         guard hasCollaborators else { return nil }
-        let cutoff = Int64(Date().addingTimeInterval(-30 * 86_400).timeIntervalSince1970)
+        let cutoff = recentCutoff(days: 30)
         let meta = prepare("""
             SELECT name, agency_class, trial_count FROM lookup_collaborator
             WHERE collaborator_id = ? LIMIT 1
@@ -3362,8 +4464,8 @@ actor TrialStore {
                 SUM(CASE WHEN t.overall_status = 'COMPLETED' THEN 1 ELSE 0 END),
                 SUM(CASE WHEN t.overall_status = 'TERMINATED' THEN 1 ELSE 0 END),
                 SUM(CASE WHEN t.phase IN ('PHASE1','EARLY_PHASE1') THEN 1 ELSE 0 END),
-                SUM(CASE WHEN t.phase IN ('PHASE2','PHASE1/PHASE2') THEN 1 ELSE 0 END),
-                SUM(CASE WHEN t.phase IN ('PHASE3','PHASE2/PHASE3') THEN 1 ELSE 0 END),
+                SUM(CASE WHEN t.phase IN ('PHASE2','PHASE1_PHASE2') THEN 1 ELSE 0 END),
+                SUM(CASE WHEN t.phase IN ('PHASE3','PHASE2_PHASE3') THEN 1 ELSE 0 END),
                 SUM(CASE WHEN t.phase = 'PHASE4' THEN 1 ELSE 0 END),
                 SUM(CASE WHEN t.has_results = 1 THEN 1 ELSE 0 END),
                 SUM(t.location_count),
@@ -3609,6 +4711,47 @@ actor TrialStore {
         }
     }
 
+    func nearbySitesInCountry(
+        latitude: Double, longitude: Double, country: String?, limit: Int
+    ) -> [SiteSummary] {
+        guard hasSites, limit > 0 else { return [] }
+        var sql = """
+            SELECT site_id, display_name, city, state, country,
+                   latitude, longitude, total_related_trial_count,
+                   recruiting_trial_count, phase_3_trial_count, organisation_count
+            FROM site
+            WHERE latitude IS NOT NULL AND longitude IS NOT NULL
+              AND recruiting_trial_count > 0
+            """
+        var args: [SQLArg] = []
+        if let country, !country.isEmpty {
+            sql += " AND country = ?"
+            args.append(.text(country))
+        }
+        sql += """
+             ORDER BY ((latitude - ?) * (latitude - ?) + (longitude - ?) * (longitude - ?))
+             LIMIT ?
+            """
+        args.append(contentsOf: [
+            .double(latitude), .double(latitude),
+            .double(longitude), .double(longitude),
+            .int(Int64(limit))
+        ])
+        let stmt = prepare(sql, args)
+        defer { sqlite3_finalize(stmt) }
+        var out: [SiteSummary] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard var summary = siteSummaryV10(from: stmt),
+                  let lat = summary.latitude, let lon = summary.longitude
+            else { continue }
+            summary.distanceMeters = NearbyDistance.meters(
+                from: latitude, lon1: longitude, to: lat, lon2: lon
+            )
+            out.append(summary)
+        }
+        return out
+    }
+
     func nearbySites(
         latitude: Double, longitude: Double, radiusMeters: Double, limit: Int
     ) -> [SiteSummary] {
@@ -3799,13 +4942,15 @@ actor TrialStore {
             let stmt = prepare("""
                 SELECT site_id, display_name, city, state, country,
                        latitude, longitude, total_related_trial_count,
-                       recruiting_trial_count, phase_3_trial_count, organisation_count
+                       recruiting_trial_count, phase_3_trial_count, organisation_count,
+                       canonical_name
                 FROM site WHERE site_id = ? LIMIT 1
                 """, [.int(id)])
             defer { sqlite3_finalize(stmt) }
             guard sqlite3_step(stmt) == SQLITE_ROW,
-                  let summary = siteSummaryV10(from: stmt)
+                  var summary = siteSummaryV10(from: stmt)
             else { return nil }
+            summary.canonicalName = text(stmt, 11)
             // Cheap path only: precomputed columns. Live joins run via `sitePublicationCounts(ref:)`.
             var detail = SiteDetail(summary: summary)
             if hasSitePublicationCounts {
@@ -3835,6 +4980,8 @@ actor TrialStore {
                 distanceMeters: nil,
                 includesNonRecruitingStudies: false
             ))
+        case .named, .unresolved:
+            return nil
         }
     }
 
@@ -3875,9 +5022,9 @@ actor TrialStore {
         guard hasPublications else { return [] }
         guard case .site(let siteId) = resolveSiteRef(ref) else { return [] }
         let stmt = prepare("""
-            SELECT p.publication_id, p.pmid, p.doi, p.openalex_id, p.title, p.journal_name,
+            SELECT p.publication_id, p.pmid, p.doi, p.openalex_id, \(publicationTitleSQL),
                    p.publication_date, p.publication_year,
-                   p.is_open_access, p.open_access_status, p.landing_page_url, p.open_access_url,
+                   p.is_open_access, p.open_access_status, \(publicationURLSQL),
                    p.enrichment_status,
                    MAX(tp.source_citation),
                    MAX(CASE WHEN tp.is_retracted = 1 THEN 1 ELSE 0 END),
@@ -3899,16 +5046,16 @@ actor TrialStore {
                 pmid: text(stmt, 1),
                 doi: text(stmt, 2),
                 openAlexID: text(stmt, 3),
-                title: text(stmt, 4),
-                journalName: text(stmt, 5),
+                title: publicationText(stmt, 4, compressedColumn: "title_z"),
+                journalName: publicationText(stmt, 5, compressedColumn: "journal_name_z"),
                 publicationDate: date(stmt, 6),
                 publicationYear: optionalInt(stmt, 7),
                 referenceType: "",
                 sourceCitation: text(stmt, 13),
                 isOpenAccess: optionalBool(stmt, 8),
                 openAccessStatus: text(stmt, 9),
-                landingPageURL: text(stmt, 10),
-                openAccessURL: text(stmt, 11),
+                landingPageURL: publicationText(stmt, 10, compressedColumn: "landing_page_url_z"),
+                openAccessURL: publicationText(stmt, 11, compressedColumn: "open_access_url_z"),
                 isRetracted: boolValue(stmt, 14),
                 retractionCount: Int(int(stmt, 15)),
                 enrichmentStatus: text(stmt, 12) ?? "citation_only"
@@ -3941,6 +5088,8 @@ actor TrialStore {
                 .sorted { $0.value > $1.value }
                 .prefix(limit)
                 .map { SiteConditionCount(condition: $0.key, trialCount: $0.value) }
+        case .named, .unresolved:
+            return []
         }
     }
 
@@ -3982,6 +5131,8 @@ actor TrialStore {
                         leadSponsorName: $0.key
                     )
                 }
+        case .named, .unresolved:
+            return []
         }
     }
 
@@ -3998,14 +5149,23 @@ actor TrialStore {
                 return summaries(trialIds: Array(ids.prefix(limit)))
             }
             return page(filter: filter(for: resolved), sort: .lastUpdatedDesc, after: nil, limit: limit)
+        case .named, .unresolved:
+            return []
         }
     }
 
     /// Prefer canonical `site:` ids when tables exist — recently viewed / favourites
-    /// may still hold pre-v11 `raw:` keys.
+    /// may still hold pre-v11 `raw:` keys or a natural key from a previous build.
     private func resolveSiteRef(_ ref: SiteRef) -> SiteRef {
         switch ref {
         case .site:
+            return ref
+        case .named(let name, let city, let country):
+            guard hasSites, let id = siteId(canonicalName: name, city: city, country: country) else {
+                return ref
+            }
+            return .site(id)
+        case .unresolved:
             return ref
         case .raw(let facility, let city, let country):
             guard hasSites, let id = lookupSiteId(facility: facility, city: city, country: country) else {
@@ -4051,11 +5211,28 @@ actor TrialStore {
 
     private func filter(for ref: SiteRef) -> TrialFilter {
         var f = TrialFilter()
+        switch ref {
+        case .named(let name, let city, let country):
+            f.siteCanonicalName = name
+            f.siteCity = city
+            f.siteCountry = country
+        case .unresolved:
+            f.siteId = "-1"
+        default:
+            break
+        }
         switch resolveSiteRef(ref) {
         case .site(let id):
             f.siteId = String(id)
+            if f.siteCanonicalName == nil, let ident = siteIdentity(id: id) {
+                f.siteCanonicalName = ident.canonicalName
+                f.siteCity = ident.city
+                f.siteCountry = ident.country
+            }
         case .raw(let facility, let city, let country):
             f.siteKey = SiteSoftKey.make(facility: facility, city: city, country: country)
+        case .named, .unresolved:
+            if f.siteId == nil { f.siteId = "-1" }
         }
         return f
     }

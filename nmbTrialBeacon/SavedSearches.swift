@@ -21,7 +21,7 @@ enum SavedSearches {
     }
 
     static func decode(_ row: SavedSearch) -> Launch? {
-        guard let filter = try? JSONDecoder().decode(TrialFilter.self, from: row.filterData) else {
+        guard let filter = TrialFilter.decoded(from: row.filterData) else {
             return nil
         }
         return Launch(
@@ -116,7 +116,7 @@ enum SavedSearches {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return rows.first { row in
             guard row.query == q, let launch = decode(row) else { return false }
-            return launch.filter == filter
+            return launch.filter.searchIdentity() == filter.searchIdentity()
         }
     }
 

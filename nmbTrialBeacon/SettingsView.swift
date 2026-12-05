@@ -18,6 +18,8 @@ struct SettingsView: View {
     @Query private var userProfiles: [UserProfile]
 
     @AppStorage("smartRecommendationsEnabled") private var smartRecommendationsEnabled = true
+    @AppStorage(HomeFocus.storageKey) private var homeFocusRaw = HomeFocus.research.rawValue
+    @AppStorage("hasCompletedOnboarding") private var hasCompletedOnboarding = true
     @AppStorage("nearbyRadiusMiles") private var nearbyRadiusMiles = LocationService.defaultRadiusMiles
     @AppStorage(BiometricLockService.enabledKey) private var biometricAuthEnabled = false
     @AppStorage("appearanceMode") private var appearanceMode = "system"
@@ -28,6 +30,7 @@ struct SettingsView: View {
     @State private var isUpdatingBiometricToggle = false
     @State private var showingConditionPicker = false
     @State private var showingCityPicker = false
+    @State private var showingTimings = false
 
     @Query(sort: \FavouriteOrganisation.favoritedAt, order: .reverse)
     private var favouriteOrgs: [FavouriteOrganisation]
@@ -61,8 +64,8 @@ struct SettingsView: View {
         NavigationStack {
             ScrollViewReader { proxy in
                 Form {
+                    personaSection
                     profileSection
-                    nearbySection
                     if !favouriteOrgs.isEmpty || !favouriteSites.isEmpty {
                         favouritesSection
                     }
@@ -75,6 +78,7 @@ struct SettingsView: View {
                 .navigationTitle("Settings")
                 .scrollEdgeEffectStyle(.soft, for: .top)
                 .scrollEdgeEffectStyle(.soft, for: .bottom)
+                .scrollDismissesKeyboard(.immediately)
                 .onAppear {
                     biometricLock.refreshAvailability()
                     ensureProfileExists()
@@ -91,35 +95,52 @@ struct SettingsView: View {
                         applyPreferredCity(place)
                     }
                 }
+                .sheet(isPresented: $showingTimings) {
+                    TimingSummaryView()
+                        .presentationDetents([.medium, .large])
+                        .presentationDragIndicator(.visible)
+                }
             }
         }
     }
 
     // MARK: - Sections
 
+    private var personaSection: some View {
+        Section {
+            Picker("Persona", selection: $homeFocusRaw) {
+                ForEach(HomeFocus.allCases) { focus in
+                    Text(focus.title).tag(focus.rawValue)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .onChange(of: homeFocusRaw) { _, newValue in
+                if newValue == HomeFocus.forMe.rawValue {
+                    smartRecommendationsEnabled = true
+                }
+            }
+            Button("Show welcome again") {
+                hasCompletedOnboarding = false
+            }
+        } header: {
+            Text("Persona")
+        } footer: {
+            Text(HomeFocus(rawValue: homeFocusRaw)?.footnote ?? "")
+        }
+    }
+
     private var profileSection: some View {
         Section {
-            Toggle("Personalized Recommendations", isOn: $smartRecommendationsEnabled)
-            if smartRecommendationsEnabled, let profile = userProfiles.first {
+            if let profile = userProfiles.first {
                 DemographicsSection(profile: profile,
                                     ageRanges: data.ageRanges,
                                     genders: data.genders,
-                                    countries: data.countries)
+                                    countries: data.countries,
+                                    studyTypes: data.studyTypes)
                 ConditionsOfInterestSection(profile: profile,
                                             onAddCondition: { showingConditionPicker = true },
                                             onRemoveCondition: removeCondition)
-            }
-        } header: {
-            Text("Your Profile")
-        } footer: {
-            Text("Personalize Home suggestions. Age, sex, country and conditions stay on this device.")
-        }
-        .id(Self.profileAnchor)
-    }
-
-    private var nearbySection: some View {
-        Section {
-            if let profile = userProfiles.first {
                 Button {
                     showingCityPicker = true
                 } label: {
@@ -132,7 +153,6 @@ struct SettingsView: View {
                     }
                 }
                 .foregroundStyle(.primary)
-
                 if profile.hasPreferredCityCoordinate {
                     Button("Use Near Me instead", role: .destructive) {
                         clearPreferredCity()
@@ -157,14 +177,15 @@ struct SettingsView: View {
 
             Picker("Search radius", selection: $nearbyRadiusMiles) {
                 ForEach(LocationService.radiusChoicesMiles, id: \.self) { miles in
-                    Text("\(miles) miles").tag(miles)
+                    Text(LocationService.radiusLabel(miles)).tag(miles)
                 }
             }
         } header: {
-            Text("Nearby Studies")
+            Text("About you")
         } footer: {
-            Text("Preferred city anchors Discover Recruiting and Nearby. Without a city, Near Me uses your device location. Home’s Recruiting Near You still needs location access.")
+            Text("Age, sex, country, study type, and conditions stay on this device. Patient uses them to filter Home. A saved sex also includes studies listed as all sexes. Accepts healthy volunteers keeps only studies that accept them. Preferred city is for Discover. Recruiting near you uses your location and this radius. Anywhere in the country drops the mile limit and stays inside the country.")
         }
+        .id(Self.profileAnchor)
     }
 
     private var favouritesSection: some View {
@@ -298,6 +319,12 @@ struct SettingsView: View {
                 SettingsDataView()
             } label: {
                 Label("Catalog & methodology", systemImage: "cylinder.split.1x2")
+            }
+
+            Button {
+                showingTimings = true
+            } label: {
+                Label("Timing summary", systemImage: "stopwatch")
             }
 
             if recentlyViewedCount > 0 {
@@ -440,6 +467,8 @@ private struct SettingsPrivacyView: View {
                                description: "Recommendations are computed on your phone")
                 PrivacyInfoRow(icon: "eye.slash", title: "No tracking",
                                description: "No personal health information is collected")
+                PrivacyInfoRow(icon: "network", title: "Offline unless you ask",
+                               description: "Check current status sends only that study’s NCT number to ClinicalTrials.gov. Your profile is not included.")
                 PrivacyInfoRow(icon: "person.crop.circle", title: "Profile",
                                description: "Age range, sex, country and conditions of interest")
                 PrivacyInfoRow(icon: "bookmark.fill", title: "Watchlist & notes",
@@ -491,7 +520,9 @@ private struct SettingsDataView: View {
                 LabeledContent("Source", value: data.stats?.source ?? "ClinicalTrials.gov (bundled)")
                 LabeledContent("Total trials", value: data.totalTrials.formatted())
                 if let snapshot = data.stats?.sourceSnapshotDate {
-                    LabeledContent("Snapshot", value: snapshot.formatted(date: .abbreviated, time: .omitted))
+                    LabeledContent("Snapshot", value: snapshot.formatted(
+                        Date.FormatStyle(date: .abbreviated, time: .omitted, timeZone: .gmt)
+                    ))
                 }
                 if let built = data.stats?.createdAt {
                     LabeledContent("Built", value: built.formatted(date: .abbreviated, time: .omitted))

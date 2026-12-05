@@ -70,6 +70,7 @@ enum FeaturedTrialEngine {
         let reserved = context.reservedEditorialNctIds
         let watchlist = Set(context.watchlistNctIds)
         let profileConditions = Set(context.profileConditions.map { $0.lowercased() })
+        let recencyAnchor = data.recencyAnchor
 
         // Fast path: today’s already-chosen pick (stable for the day).
         if let preferred = context.preferredNctId,
@@ -81,7 +82,8 @@ enum FeaturedTrialEngine {
             let kept = Candidate(trial: summary)
             return await resolve(
                 kept,
-                reason: reason(for: kept, profileConditions: profileConditions, watchConditions: []),
+                reason: reason(for: kept, profileConditions: profileConditions, watchConditions: [],
+                               recencyAnchor: recencyAnchor),
                 data: data,
                 context: context
             )
@@ -109,19 +111,8 @@ enum FeaturedTrialEngine {
             pool[summary.nctId] = candidate
         }
 
-        // Pool 1 — recruiting near the user’s place (also supplies the map pin).
-        let radiusMeters = Double(context.radiusMiles) * NearbyDistance.metersPerMile
-        if let coordinate = context.coordinate {
-            let hits = await data.nearbyRecruiting(
-                latitude: coordinate.latitude,
-                longitude: coordinate.longitude,
-                radiusMeters: radiusMeters,
-                filter: base,
-                countryHint: context.countryHint,
-                limit: 120
-            )
-            for hit in hits { add(hit.trial, nearby: hit) }
-        }
+        // Place is the Nearby card's job. Searching sites here held Featured
+        // (and the rest of Home) behind the location query.
 
         // Pool 2 — conditions of interest (profile + mined from watchlist).
         let interestConditions = Set(context.profileConditions)
@@ -171,11 +162,13 @@ enum FeaturedTrialEngine {
         }
         let candidates = pool.values.filter { !excluded.contains($0.trial.nctId) }
         guard !candidates.isEmpty else { return nil }
+        let radiusMeters = LocationService.isAnywhereInCountry(context.radiusMiles)
+            ? 500 * NearbyDistance.metersPerMile
+            : Double(max(context.radiusMiles, 1)) * NearbyDistance.metersPerMile
 
-        let now = Date()
         func daysAgo(_ date: Date?) -> Int? {
             guard let date else { return nil }
-            return Calendar.current.dateComponents([.day], from: date, to: now).day
+            return Calendar.current.dateComponents([.day], from: date, to: recencyAnchor).day
         }
 
         func score(_ c: Candidate) -> Double {
@@ -215,13 +208,15 @@ enum FeaturedTrialEngine {
         guard let winner else { return nil }
         return await resolve(winner, reason: reason(for: winner,
                                                     profileConditions: profileConditions,
-                                                    watchConditions: watchConditions),
+                                                    watchConditions: watchConditions,
+                                                    recencyAnchor: recencyAnchor),
                              data: data, context: context)
     }
 
     private static func reason(for c: Candidate,
                                profileConditions: Set<String>,
-                               watchConditions: Set<String>) -> String? {
+                               watchConditions: Set<String>,
+                               recencyAnchor: Date) -> String? {
         if let cond = c.trial.primaryCondition,
            profileConditions.contains(cond.lowercased()) {
             return "Matches your interest in \(cond)"
@@ -237,7 +232,7 @@ enum FeaturedTrialEngine {
             return "Led by \(org), which you viewed recently"
         }
         if let posted = c.trial.firstPostedDate,
-           let days = Calendar.current.dateComponents([.day], from: posted, to: Date()).day,
+           let days = Calendar.current.dateComponents([.day], from: posted, to: recencyAnchor).day,
            days <= 30 {
             return "Newly posted study"
         }

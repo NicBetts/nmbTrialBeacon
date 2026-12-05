@@ -20,6 +20,7 @@ struct SaveSearchSheet: View {
     var existing: SavedSearch? = nil
     var onSaved: () -> Void
 
+    @Environment(TrialDataService.self) private var data
     @Environment(\.modelContext) private var modelContext
     @Environment(\.dismiss) private var dismiss
 
@@ -144,20 +145,23 @@ struct SaveSearchSheet: View {
     }
 
     private func save() {
-        let row = SavedSearches.save(
-            name: name,
-            filter: filter,
-            query: query,
-            sort: sort,
-            scope: scope,
-            context: modelContext
-        )
-        if row != nil {
-            onSaved()
-            dismiss()
-        } else {
-            atLimit = SavedSearches.isAtLimit(context: modelContext)
-            saveFailed = true
+        Task {
+            let stable = await data.stabilize(filter)
+            let row = SavedSearches.save(
+                name: name,
+                filter: stable,
+                query: query,
+                sort: sort,
+                scope: scope,
+                context: modelContext
+            )
+            if row != nil {
+                onSaved()
+                dismiss()
+            } else {
+                atLimit = SavedSearches.isAtLimit(context: modelContext)
+                saveFailed = true
+            }
         }
     }
 }

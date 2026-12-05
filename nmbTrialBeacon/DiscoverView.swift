@@ -106,6 +106,10 @@ struct DiscoverView: View {
     @State private var recruitingNearbyCount: Int?
     /// Live counts / icons for favourites rows (identityKey → stats).
     @State private var favouriteStats: [String: FavouriteRowStats] = [:]
+    /// Current row ids for favourites stored under a natural key, so a list
+    /// row that still carries `org:123` can show the star.
+    @State private var favouriteResolvedOrgIds: Set<Int64> = []
+    @State private var favouriteResolvedSiteIds: Set<Int64> = []
 
     private var profile: UserProfile? { userProfiles.first }
 
@@ -357,14 +361,9 @@ struct DiscoverView: View {
                         }
                         .buttonStyle(.plain)
                         .contextMenu {
-                            let key = org.ref.identityKey
-                            let isFav = favouriteOrgKeys.contains(key)
+                            let isFav = organisationIsFavourite(org.ref)
                             Button {
-                                _ = EntityFavourites.toggleOrganisation(
-                                    identityKey: key,
-                                    displayName: org.displayName,
-                                    context: modelContext
-                                )
+                                toggleOrganisationFavourite(ref: org.ref, displayName: org.displayName)
                             } label: {
                                 Label(
                                     isFav ? "Remove from Favourites" : "Add to Favourites",
@@ -414,14 +413,9 @@ struct DiscoverView: View {
                         }
                         .buttonStyle(.plain)
                         .contextMenu {
-                            let key = site.ref.identityKey
-                            let isFav = favouriteSiteKeys.contains(key)
+                            let isFav = siteIsFavourite(site.ref)
                             Button {
-                                _ = EntityFavourites.toggleSite(
-                                    identityKey: key,
-                                    displayName: site.displayName,
-                                    context: modelContext
-                                )
+                                toggleSiteFavourite(ref: site.ref, displayName: site.displayName)
                             } label: {
                                 Label(
                                     isFav ? "Remove from Favourites" : "Add to Favourites",
@@ -804,56 +798,110 @@ struct DiscoverView: View {
         Set(favouriteSites.map(\.identityKey))
     }
 
+    private func organisationIsFavourite(_ ref: OrganisationRef) -> Bool {
+        if favouriteOrgKeys.contains(ref.identityKey) { return true }
+        if case .organisation(let id) = ref { return favouriteResolvedOrgIds.contains(id) }
+        return false
+    }
+
+    private func siteIsFavourite(_ ref: SiteRef) -> Bool {
+        if favouriteSiteKeys.contains(ref.identityKey) { return true }
+        if case .site(let id) = ref { return favouriteResolvedSiteIds.contains(id) }
+        return false
+    }
+
+    private func toggleOrganisationFavourite(ref: OrganisationRef, displayName: String) {
+        Task {
+            let key = await data.persistentOrganisationKey(for: ref)
+            let on = EntityFavourites.toggleOrganisation(
+                identityKey: key,
+                displayName: displayName,
+                context: modelContext
+            )
+            if case .organisation(let id) = ref {
+                if on { favouriteResolvedOrgIds.insert(id) }
+                else { favouriteResolvedOrgIds.remove(id) }
+            }
+        }
+    }
+
+    private func toggleSiteFavourite(ref: SiteRef, displayName: String) {
+        Task {
+            let key = await data.persistentSiteKey(for: ref)
+            let on = EntityFavourites.toggleSite(
+                identityKey: key,
+                displayName: displayName,
+                context: modelContext
+            )
+            if case .site(let id) = ref {
+                if on { favouriteResolvedSiteIds.insert(id) }
+                else { favouriteResolvedSiteIds.remove(id) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func removeOrganisationFavourite(_ row: FavouriteOrganisation) -> some View {
+        Button(role: .destructive) {
+            _ = EntityFavourites.toggleOrganisation(
+                identityKey: row.identityKey,
+                displayName: row.displayName,
+                context: modelContext
+            )
+        } label: {
+            Label("Remove from Favourites", systemImage: "star.slash")
+        }
+    }
+
+    @ViewBuilder
+    private func removeSiteFavourite(_ row: FavouriteSite) -> some View {
+        Button(role: .destructive) {
+            _ = EntityFavourites.toggleSite(
+                identityKey: row.identityKey,
+                displayName: row.displayName,
+                context: modelContext
+            )
+        } label: {
+            Label("Remove from Favourites", systemImage: "star.slash")
+        }
+    }
+
     @ViewBuilder
     private func favouriteRow(_ item: FavouriteItem) -> some View {
         let stats = favouriteStats[item.identityKey]
         switch item {
         case .organisation(let row):
             if let ref = row.ref {
-                NavigationLink(value: OrganisationRoute(ref: ref)) {
-                    favouriteRowContent(
-                        title: row.displayName,
-                        subtitle: stats?.subtitle,
-                        kind: .organisation(stats?.category ?? .other),
-                        active: stats?.activeCount,
-                        recruiting: stats?.recruitingCount
-                    )
-                }
-                .buttonStyle(.plain)
-                .contextMenu {
-                    Button(role: .destructive) {
-                        _ = EntityFavourites.toggleOrganisation(
-                            identityKey: row.identityKey,
-                            displayName: row.displayName,
-                            context: modelContext
-                        )
-                    } label: {
-                        Label("Remove from Favourites", systemImage: "star.slash")
-                    }
+                let content = favouriteRowContent(
+                    title: row.displayName,
+                    subtitle: ref.isUnresolved ? "Not matched in this database" : stats?.subtitle,
+                    kind: .organisation(stats?.category ?? .other),
+                    active: ref.isUnresolved ? nil : stats?.activeCount,
+                    recruiting: ref.isUnresolved ? nil : stats?.recruitingCount
+                )
+                if ref.isUnresolved {
+                    content.contextMenu { removeOrganisationFavourite(row) }
+                } else {
+                    NavigationLink(value: OrganisationRoute(ref: ref)) { content }
+                        .buttonStyle(.plain)
+                        .contextMenu { removeOrganisationFavourite(row) }
                 }
             }
         case .site(let row):
             if let ref = row.ref {
-                NavigationLink(value: SiteRoute(ref: ref)) {
-                    favouriteRowContent(
-                        title: row.displayName,
-                        subtitle: stats?.subtitle,
-                        kind: .site,
-                        active: stats?.activeCount,
-                        recruiting: stats?.recruitingCount
-                    )
-                }
-                .buttonStyle(.plain)
-                .contextMenu {
-                    Button(role: .destructive) {
-                        _ = EntityFavourites.toggleSite(
-                            identityKey: row.identityKey,
-                            displayName: row.displayName,
-                            context: modelContext
-                        )
-                    } label: {
-                        Label("Remove from Favourites", systemImage: "star.slash")
-                    }
+                let content = favouriteRowContent(
+                    title: row.displayName,
+                    subtitle: ref.isUnresolved ? "Not matched in this database" : stats?.subtitle,
+                    kind: .site,
+                    active: ref.isUnresolved ? nil : stats?.activeCount,
+                    recruiting: ref.isUnresolved ? nil : stats?.recruitingCount
+                )
+                if ref.isUnresolved {
+                    content.contextMenu { removeSiteFavourite(row) }
+                } else {
+                    NavigationLink(value: SiteRoute(ref: ref)) { content }
+                        .buttonStyle(.plain)
+                        .contextMenu { removeSiteFavourite(row) }
                 }
             }
         }
@@ -918,15 +966,19 @@ struct DiscoverView: View {
     }
 
     private func loadFavouriteStats() async {
+        let mark = PerfTrace.shared.mark()
         await data.waitUntilReady()
         let items = favouriteItems
         guard !items.isEmpty else {
             favouriteStats = [:]
+            PerfTrace.shared.finish("Discover · favourite stats", since: mark, detail: "none saved")
             return
         }
 
         var next: [String: FavouriteRowStats] = [:]
-        await withTaskGroup(of: (String, FavouriteRowStats)?.self) { group in
+        var orgIds: Set<Int64> = []
+        var siteIds: Set<Int64> = []
+        await withTaskGroup(of: (String, FavouriteRowStats, Int64?, Int64?)?.self) { group in
             for item in items {
                 group.addTask {
                     switch item {
@@ -935,21 +987,32 @@ struct DiscoverView: View {
                               let detail = await data.organisationDetail(ref: ref)
                         else { return nil }
                         let s = detail.summary
+                        let orgId: Int64? = {
+                            if case .organisation(let id) = s.ref { return id }
+                            return nil
+                        }()
                         return (row.identityKey, FavouriteRowStats(
                             category: s.category,
                             subtitle: s.classLabel,
                             activeCount: s.activeTrialCount,
                             recruitingCount: s.recruitingTrialCount
-                        ))
+                        ), orgId, nil)
                     case .site(let row):
                         guard let ref = row.ref,
                               let detail = await data.siteDetail(ref: ref)
                         else { return nil }
                         let s = detail.summary
                         var active = s.totalRelatedTrialCount
-                        if case .site(let id) = ref {
+                        let siteId: Int64? = {
+                            if case .site(let id) = s.ref { return id }
+                            return nil
+                        }()
+                        if let siteId {
                             var filter = TrialFilter()
-                            filter.siteId = String(id)
+                            filter.siteId = String(siteId)
+                            filter.siteCanonicalName = s.canonicalName
+                            filter.siteCity = s.city ?? ""
+                            filter.siteCountry = s.country ?? ""
                             filter.activeOnly = true
                             active = await data.count(filter: filter)
                         }
@@ -959,17 +1022,26 @@ struct DiscoverView: View {
                             subtitle: place.isEmpty ? nil : place,
                             activeCount: active,
                             recruitingCount: s.recruitingTrialCount
-                        ))
+                        ), nil, siteId)
                     }
                 }
             }
             for await result in group {
-                if let (key, stats) = result {
+                if let (key, stats, orgId, siteId) = result {
                     next[key] = stats
+                    if let orgId { orgIds.insert(orgId) }
+                    if let siteId { siteIds.insert(siteId) }
                 }
             }
         }
         favouriteStats = next
+        favouriteResolvedOrgIds = orgIds
+        favouriteResolvedSiteIds = siteIds
+        PerfTrace.shared.finish(
+            "Discover · favourite stats",
+            since: mark,
+            detail: "\(items.count) saved"
+        )
     }
 
     // MARK: Recently viewed
@@ -991,7 +1063,7 @@ struct DiscoverView: View {
                 ForEach(recentItems, id: \.id) { item in
                     switch item {
                     case .organisation(let row):
-                        if let ref = row.ref {
+                        if let ref = row.ref, !ref.isUnresolved {
                             NavigationLink(value: OrganisationRoute(ref: ref)) {
                                 chip(row.displayName)
                             }
@@ -1021,7 +1093,7 @@ struct DiscoverView: View {
                             }
                         }
                     case .site(let row):
-                        if let ref = row.ref {
+                        if let ref = row.ref, !ref.isUnresolved {
                             NavigationLink(value: SiteRoute(ref: ref)) {
                                 chip(row.displayName)
                             }
@@ -1080,6 +1152,7 @@ struct DiscoverView: View {
     }
 
     private func loadLandscapeCounts() async {
+        let mark = PerfTrace.shared.mark()
         await data.waitUntilReady()
         async let orgs = data.organisationEntityCount()
         async let sites = data.siteEntityCount()
@@ -1089,10 +1162,12 @@ struct DiscoverView: View {
         siteCount = await sites
         conditionCount = await conditions
         interventionCount = await interventions
+        PerfTrace.shared.finish("Discover · category counts", since: mark)
     }
 
     private func loadPopularOrgs(limit: Int) async {
         isLoadingPopularOrgs = true
+        let mark = PerfTrace.shared.mark()
         await data.waitUntilReady()
         var rows = await data.popularOrganisations(limit: limit)
         if rows.isEmpty {
@@ -1100,37 +1175,46 @@ struct DiscoverView: View {
         }
         popularOrgs = rows
         isLoadingPopularOrgs = false
+        PerfTrace.shared.finish("Discover · popular organisations", since: mark, detail: "\(rows.count) rows")
     }
 
     private func loadPopularSites(limit: Int) async {
         isLoadingPopularSites = true
+        let mark = PerfTrace.shared.mark()
         await data.waitUntilReady()
         popularSites = await data.highActivitySites(limit: limit)
         isLoadingPopularSites = false
+        PerfTrace.shared.finish("Discover · popular sites", since: mark, detail: "\(popularSites.count) rows")
     }
 
     private func loadPopularConditions(limit: Int) async {
         isLoadingPopularConditions = true
+        let mark = PerfTrace.shared.mark()
         await data.waitUntilReady()
         guard data.supportsPopularCondition else {
             popularConditions = []
             isLoadingPopularConditions = false
+            PerfTrace.shared.finish("Discover · popular conditions", since: mark, detail: "unsupported")
             return
         }
         popularConditions = await data.popularConditions(limit: limit)
         isLoadingPopularConditions = false
+        PerfTrace.shared.finish("Discover · popular conditions", since: mark, detail: "\(popularConditions.count) rows")
     }
 
     private func loadPopularInterventions(limit: Int) async {
         isLoadingPopularInterventions = true
+        let mark = PerfTrace.shared.mark()
         await data.waitUntilReady()
         guard data.supportsPopularIntervention else {
             popularInterventions = []
             isLoadingPopularInterventions = false
+            PerfTrace.shared.finish("Discover · popular interventions", since: mark, detail: "unsupported")
             return
         }
         popularInterventions = await data.popularInterventions(limit: limit)
         isLoadingPopularInterventions = false
+        PerfTrace.shared.finish("Discover · popular interventions", since: mark, detail: "\(popularInterventions.count) rows")
     }
 
     private func loadRecruitingCount() async {
@@ -1141,16 +1225,15 @@ struct DiscoverView: View {
             return
         }
         await data.waitUntilReady()
-        let radiusMeters = Double(radiusMiles) * NearbyDistance.metersPerMile
-        let hits = await data.nearbyRecruiting(
+        let result = await data.nearbyRecruitingForRadius(
+            miles: radiusMiles,
             latitude: coordinate.latitude,
             longitude: coordinate.longitude,
-            radiusMeters: radiusMeters,
             filter: TrialFilter(),
             countryHint: anchor?.countryHint ?? location.countryName,
-            limit: 400
+            limit: 0
         )
-        recruitingNearbyCount = hits.count
+        recruitingNearbyCount = result.total
     }
 
     // MARK: Lists

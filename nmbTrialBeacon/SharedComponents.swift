@@ -154,14 +154,14 @@ struct TrialSummaryRow: View {
         switch kind {
         case .lastUpdated:
             if let display = summary.lastUpdateDisplay { return display }
-            return summary.lastUpdatePostDate.formattedWithUserPreference()
+            return summary.lastUpdatePostDate.formattedUTCDateWithUserPreference()
         case .firstPosted:
             if let display = summary.firstPostedDisplay { return display }
             guard let date = summary.firstPostedDate else {
                 return summary.lastUpdateDisplay
-                    ?? summary.lastUpdatePostDate.formattedWithUserPreference()
+                    ?? summary.lastUpdatePostDate.formattedUTCDateWithUserPreference()
             }
-            return date.formattedWithUserPreference()
+            return date.formattedUTCDateWithUserPreference()
         }
     }
 }

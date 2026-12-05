@@ -13,6 +13,14 @@ import CoreLocation
 
 // MARK: - List row
 
+struct PatientStudyPick: Sendable, Equatable {
+    var trial: TrialSummary
+    var siteCity: String?
+    var siteCountry: String?
+    var distanceMeters: Double?
+    var usedNearestSite: Bool
+}
+
 struct TrialSummary: Identifiable, Sendable, Hashable {
     let trialId: Int64
     let nctId: String
@@ -65,6 +73,8 @@ struct TrialLocationInfo: Identifiable, Sendable, Hashable {
     let status: String?
     let latitude: Double?
     let longitude: Double?
+    /// Schema v15 location index 8. Empty on v13–v14, and when this site has no contact.
+    var contacts: [StudyContact] = []
 
     var coordinate: CLLocationCoordinate2D? {
         guard let latitude, let longitude else { return nil }
@@ -155,6 +165,9 @@ struct TrialDetail: Identifiable, Sendable {
     let officialTitle: String?
     let briefSummary: String?          // decompressed from brief_summary_z
     let detailedDescription: String?   // decompressed from detailed_description_z
+    /// Schema v16: the registry has a description and this file left it out.
+    /// A stored description is shown even if the flag was also set.
+    let detailedDescriptionHeldBack: Bool
     /// Formatted from epoch + `date_precision` in UTC (schema v4); legacy files
     /// still supply the old `*_date_display` strings.
     let startDateDisplay: String?
@@ -187,6 +200,8 @@ struct TrialDetail: Identifiable, Sendable {
     /// Schema v9+: present only when results were posted (`trial_results` row).
     let results: TrialResultsSummary?
     let eligibility: TrialEligibilityInfo?
+    /// Schema v15 `detail_z` key `c`. Empty when the file has no central contact.
+    let centralContacts: [StudyContact]
 
     var id: Int64 { summary.trialId }
     var nctId: String { summary.nctId }
@@ -208,13 +223,25 @@ nonisolated struct TrialFilter: Equatable, Hashable, Sendable, Codable {
     /// Exact match on `trial.lead_sponsor_name`.
     var leadSponsor: String?
     /// Schema v10+: `organisation.organisation_id` as a decimal string.
+    /// Volatile across database rebuilds. Prefer `organisationCanonicalName`.
     var organisationId: String?
+    /// Natural key. Resolved to the current `organisation_id` when a search runs.
+    var organisationCanonicalName: String?
+    /// Paired with `organisationCanonicalName`. Empty string is a real class.
+    var organisationClass: String?
     /// Schema v10+: `lead_sponsor` or `collaborator` when scoping an organisation filter.
     var organisationRole: String?
-    /// Schema v10+: `site.site_id` as a decimal string.
+    /// Schema v10+: `site.site_id` as a decimal string. Volatile across rebuilds.
     var siteId: String?
+    /// Natural key (`site.canonical_name`) paired with `siteCity` / `siteCountry`.
+    var siteCanonicalName: String?
+    var siteCity: String?
+    var siteCountry: String?
     /// Schema v9 fallback: soft site key `facility|city|country` (see `SiteSoftKey`).
     var siteKey: String?
+    /// Stable collaborator identity: `name` + unit separator + `agency_class`.
+    /// Resolved to the current `collaborator_id` when a search runs.
+    var collaboratorIdentities: [String] = []
     /// `nil` = any; `true` / `false` match `trial.has_results`.
     var hasResults: Bool?
     /// `nil` = any; matches `trial.fda_regulated_drug`.
@@ -228,25 +255,39 @@ nonisolated struct TrialFilter: Equatable, Hashable, Sendable, Codable {
     /// Schema v9+: `trial_results.results_flags` bit 2. `nil` = any.
     var hasStatisticalAnalysis: Bool?
     var gender: String?
+    /// Male or Female also matches studies listed as ALL.
+    /// Trials for me sets this. Search starts off and exposes it as Include All.
+    var genderIncludesAll: Bool = false
     var lastUpdatedWithinDays: Int?
     /// Trials whose `first_posted_date` falls within this many days.
     var firstPostedWithinDays: Int?
     /// A `lookup_age_range` value: CHILD, ADULT or OLDER_ADULT.
     var ageRange: String?
+    /// Exact age. When set, the study's minimum and maximum age are used
+    /// instead of the age-group bit.
+    var ageYears: Int?
+    /// Studies that accept healthy volunteers. Nil means any study.
+    var acceptsHealthyVolunteers: Bool?
     var activeOnly: Bool = false
+    /// Schema v13+: `fda_drug.canonical_ingredient` — trials linked through `trial_drug`.
+    var fdaIngredient: String?
+    /// Drops trials whose primary condition is a population label (e.g. Healthy),
+    /// matching the `*_excl_healthy` aggregate scopes.
+    var excludeHealthyVolunteers: Bool = false
 
     // These are read from the store actor as well as from views, so they are
     // explicitly nonisolated rather than picking up the module's MainActor default.
     nonisolated var isEmpty: Bool {
         status == nil && studyType == nil && phase == nil && phases.isEmpty && country == nil &&
-        conditions.isEmpty && collaborators.isEmpty && leadSponsor == nil &&
-        organisationId == nil && organisationRole == nil &&
-        siteId == nil && siteKey == nil &&
+        conditions.isEmpty && collaborators.isEmpty && collaboratorIdentities.isEmpty && leadSponsor == nil &&
+        organisationId == nil && organisationCanonicalName == nil && organisationRole == nil &&
+        siteId == nil && siteCanonicalName == nil && siteKey == nil &&
         hasResults == nil && fdaRegulatedDrug == nil && hasExpandedAccess == nil &&
         hasSeriousAdverseEvents == nil && hasOtherAdverseEvents == nil &&
         hasStatisticalAnalysis == nil && gender == nil &&
         lastUpdatedWithinDays == nil && firstPostedWithinDays == nil &&
-        ageRange == nil && !activeOnly
+        ageRange == nil && ageYears == nil && acceptsHealthyVolunteers == nil &&
+        !activeOnly && fdaIngredient == nil && !excludeHealthyVolunteers
     }
 
     /// Number of user-facing active filters (used for the "Filters (n)" badge).
@@ -257,10 +298,10 @@ nonisolated struct TrialFilter: Equatable, Hashable, Sendable, Codable {
         if phase != nil || !phases.isEmpty { n += 1 }
         if country != nil { n += 1 }
         if !conditions.isEmpty { n += 1 }
-        if !collaborators.isEmpty { n += 1 }
+        if !collaborators.isEmpty || !collaboratorIdentities.isEmpty { n += 1 }
         if leadSponsor != nil { n += 1 }
-        if organisationId != nil { n += 1 }
-        if siteId != nil || siteKey != nil { n += 1 }
+        if organisationId != nil || organisationCanonicalName != nil { n += 1 }
+        if siteId != nil || siteCanonicalName != nil || siteKey != nil { n += 1 }
         if hasResults != nil { n += 1 }
         if fdaRegulatedDrug != nil { n += 1 }
         if hasExpandedAccess != nil { n += 1 }
@@ -270,8 +311,11 @@ nonisolated struct TrialFilter: Equatable, Hashable, Sendable, Codable {
         if gender != nil { n += 1 }
         if lastUpdatedWithinDays != nil { n += 1 }
         if firstPostedWithinDays != nil { n += 1 }
-        if ageRange != nil { n += 1 }
+        if ageRange != nil || ageYears != nil { n += 1 }
+        if acceptsHealthyVolunteers != nil { n += 1 }
         if activeOnly { n += 1 }
+        if fdaIngredient != nil { n += 1 }
+        if excludeHealthyVolunteers { n += 1 }
         return n
     }
 
@@ -300,17 +344,27 @@ nonisolated struct TrialFilter: Equatable, Hashable, Sendable, Codable {
             let label = conditions.count == 1 ? (conditions.first ?? "") : "\(conditions.count) conditions"
             chips.append(Chip(kind: .conditions, rawValue: label))
         }
-        if !collaborators.isEmpty {
+        if !collaboratorIdentities.isEmpty {
+            let label = collaboratorIdentities.count == 1
+                ? (collaboratorIdentities[0].components(separatedBy: "\u{1e}").first ?? "")
+                : "\(collaboratorIdentities.count) collaborators"
+            chips.append(Chip(kind: .collaborators, rawValue: label))
+        } else if !collaborators.isEmpty {
             let label = collaborators.count == 1
                 ? (collaborators.first ?? "")
                 : "\(collaborators.count) collaborators"
             chips.append(Chip(kind: .collaborators, rawValue: label))
         }
         if let leadSponsor { chips.append(Chip(kind: .leadSponsor, rawValue: leadSponsor)) }
-        if let organisationId {
+        if let organisationCanonicalName {
+            chips.append(Chip(kind: .organisation, rawValue: organisationCanonicalName))
+        } else if let organisationId {
             chips.append(Chip(kind: .organisation, rawValue: organisationId))
         }
-        if let siteId {
+        if let siteCanonicalName {
+            let place = [siteCanonicalName, siteCity].compactMap { $0 }.filter { !$0.isEmpty }
+            chips.append(Chip(kind: .site, rawValue: place.joined(separator: ", ")))
+        } else if let siteId {
             chips.append(Chip(kind: .site, rawValue: siteId))
         } else if let siteKey {
             chips.append(Chip(kind: .site, rawValue: siteKey))
@@ -338,13 +392,28 @@ nonisolated struct TrialFilter: Equatable, Hashable, Sendable, Codable {
             chips.append(Chip(kind: .hasStatisticalAnalysis,
                               rawValue: hasStatisticalAnalysis ? "Statistical analysis" : "No statistical analysis"))
         }
-        if let gender { chips.append(Chip(kind: .gender, rawValue: gender)) }
-        if let ageRange { chips.append(Chip(kind: .ageRange, rawValue: ageRange)) }
+        if let gender {
+            chips.append(Chip(kind: .gender, rawValue: gender, includesAllSexes: genderIncludesAll))
+        }
+        if let ageYears {
+            chips.append(Chip(kind: .ageYears, rawValue: "\(ageYears)"))
+        } else if let ageRange {
+            chips.append(Chip(kind: .ageRange, rawValue: ageRange))
+        }
+        if acceptsHealthyVolunteers == true {
+            chips.append(Chip(kind: .acceptsHealthyVolunteers, rawValue: "Accepts healthy volunteers"))
+        }
         if let days = lastUpdatedWithinDays {
             chips.append(Chip(kind: .updatedWithin, rawValue: "Updated in \(days) days"))
         }
         if let days = firstPostedWithinDays {
             chips.append(Chip(kind: .postedWithin, rawValue: "Added in \(days) days"))
+        }
+        if let fdaIngredient {
+            chips.append(Chip(kind: .fdaIngredient, rawValue: fdaIngredient))
+        }
+        if excludeHealthyVolunteers {
+            chips.append(Chip(kind: .excludeHealthyVolunteers, rawValue: "Excluding healthy volunteers"))
         }
         return chips
     }
@@ -354,7 +423,9 @@ nonisolated struct TrialFilter: Equatable, Hashable, Sendable, Codable {
             case activeOnly, status, phase, studyType, country, conditions, collaborators,
                  leadSponsor, organisation, site, hasResults, fdaRegulatedDrug, hasExpandedAccess,
                  hasSeriousAdverseEvents, hasOtherAdverseEvents, hasStatisticalAnalysis,
-                 gender, ageRange, updatedWithin, postedWithin
+                 gender, ageRange, ageYears, acceptsHealthyVolunteers,
+                 updatedWithin, postedWithin, fdaIngredient,
+                 excludeHealthyVolunteers
 
             /// The lookup whose `display` column names this value, when there is one.
             var dimension: LookupDimension? {
@@ -365,14 +436,18 @@ nonisolated struct TrialFilter: Equatable, Hashable, Sendable, Codable {
                 case .gender:    return .gender
                 case .ageRange:  return .ageRange
                 case .activeOnly, .country, .conditions, .collaborators, .leadSponsor,
+                     .ageYears, .acceptsHealthyVolunteers,
                      .organisation, .site, .hasResults, .fdaRegulatedDrug, .hasExpandedAccess,
                      .hasSeriousAdverseEvents, .hasOtherAdverseEvents, .hasStatisticalAnalysis,
-                     .updatedWithin, .postedWithin: return nil
+                     .updatedWithin, .postedWithin, .fdaIngredient,
+                     .excludeHealthyVolunteers: return nil
                 }
             }
         }
         let kind: Kind
         let rawValue: String
+        /// Patient sex chip: Female or Male also includes studies listed as all sexes.
+        var includesAllSexes: Bool = false
         var id: Kind { kind }
     }
 
@@ -384,21 +459,59 @@ nonisolated struct TrialFilter: Equatable, Hashable, Sendable, Codable {
         case .studyType:               studyType = nil
         case .country:                 country = nil
         case .conditions:              conditions = []
-        case .collaborators:           collaborators = []
+        case .collaborators:           collaborators = []; collaboratorIdentities = []
         case .leadSponsor:             leadSponsor = nil
-        case .organisation:            organisationId = nil; organisationRole = nil
-        case .site:                    siteId = nil; siteKey = nil
+        case .organisation:
+            organisationId = nil
+            organisationCanonicalName = nil
+            organisationClass = nil
+            organisationRole = nil
+        case .site:
+            siteId = nil
+            siteCanonicalName = nil
+            siteCity = nil
+            siteCountry = nil
+            siteKey = nil
         case .hasResults:              hasResults = nil
         case .fdaRegulatedDrug:        fdaRegulatedDrug = nil
         case .hasExpandedAccess:       hasExpandedAccess = nil
         case .hasSeriousAdverseEvents: hasSeriousAdverseEvents = nil
         case .hasOtherAdverseEvents:   hasOtherAdverseEvents = nil
         case .hasStatisticalAnalysis:  hasStatisticalAnalysis = nil
-        case .gender:                  gender = nil
+        case .gender:
+            gender = nil
+            genderIncludesAll = false
         case .ageRange:                ageRange = nil
+        case .ageYears:                ageYears = nil
+        case .acceptsHealthyVolunteers: acceptsHealthyVolunteers = nil
         case .updatedWithin:           lastUpdatedWithinDays = nil
         case .postedWithin:            firstPostedWithinDays = nil
+        case .fdaIngredient:           fdaIngredient = nil
+        case .excludeHealthyVolunteers: excludeHealthyVolunteers = false
         }
+    }
+
+    /// Compare saved searches without the volatile row ids once a natural key is present.
+    func searchIdentity() -> TrialFilter {
+        var copy = self
+        if copy.organisationCanonicalName != nil { copy.organisationId = nil }
+        if copy.siteCanonicalName != nil { copy.siteId = nil }
+        if !copy.collaboratorIdentities.isEmpty { copy.collaborators = [] }
+        return copy
+    }
+
+    /// Older saved JSON lacks keys added after the first release. Synthesized
+    /// Codable rejects a missing non-optional array, so those keys are filled in.
+    static func decoded(from data: Data) -> TrialFilter? {
+        guard var obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return try? JSONDecoder().decode(TrialFilter.self, from: data)
+        }
+        if obj["phases"] == nil { obj["phases"] = [String]() }
+        if obj["collaboratorIdentities"] == nil { obj["collaboratorIdentities"] = [String]() }
+        if obj["excludeHealthyVolunteers"] == nil { obj["excludeHealthyVolunteers"] = false }
+        if obj["genderIncludesAll"] == nil { obj["genderIncludesAll"] = false }
+        guard let patched = try? JSONSerialization.data(withJSONObject: obj) else { return nil }
+        return try? JSONDecoder().decode(TrialFilter.self, from: patched)
     }
 
     /// Inclusive year bounds for `ageRange` on schema v1/v2 (CSV `std_ages`).
@@ -409,6 +522,22 @@ nonisolated struct TrialFilter: Equatable, Hashable, Sendable, Codable {
         case "ADULT":       return (18, 64)
         case "OLDER_ADULT": return (65, 130)
         default:            return nil
+        }
+    }
+
+    /// Female matches `FEMALE` and `ALL`. Male matches `MALE` and `ALL`.
+    /// All, blank, or any other saved value does not restrict sex.
+    mutating func applyPatientSex(_ raw: String?) {
+        let value = raw?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased() ?? ""
+        switch value {
+        case "MALE", "FEMALE":
+            gender = value
+            genderIncludesAll = true
+        default:
+            gender = nil
+            genderIncludesAll = false
         }
     }
 
@@ -578,7 +707,8 @@ struct InterventionLookupValue: Identifiable, Sendable, Hashable {
     let trialCount: Int
     /// Dominant CTG intervention type when known (e.g. `DRUG`); may be empty.
     let type: String
-    /// True when `value` matches a Drugs@FDA ingredient or brand in `fda_drug` / `fda_brand`.
+    /// True when `value` matches a Drugs@FDA ingredient or brand in `fda_drug` / `fda_brand`,
+    /// or an intervention name `trial_drug` links to one.
     /// Catalog presence only — not a claim the trial’s indication is approved.
     let inFdaCatalog: Bool
 
@@ -602,14 +732,14 @@ struct PulseCapabilities: Sendable {
 }
 
 /// 30-day registry activity for the Pulse headline (natural prose, not a KPI strip).
-struct PulseRecentActivity: Sendable {
+struct PulseRecentActivity: Sendable, Codable {
     var newTrials: Int
     var beganRecruiting: Int
     var completed: Int
     var terminated: Int
 }
 
-struct PulseOnThisDay: Sendable, Identifiable {
+struct PulseOnThisDay: Sendable, Identifiable, Codable {
     let nctId: String
     let briefTitle: String
     let firstPostedYear: Int
@@ -621,7 +751,7 @@ struct PulseOnThisDay: Sendable, Identifiable {
     var id: String { nctId }
 }
 
-struct PulseInterestingTrial: Sendable, Identifiable {
+struct PulseInterestingTrial: Sendable, Identifiable, Codable {
     let nctId: String
     let briefTitle: String
     let primaryCondition: String?
@@ -632,7 +762,7 @@ struct PulseInterestingTrial: Sendable, Identifiable {
     var id: String { nctId }
 }
 
-struct PulseConditionGrowth: Sendable, Identifiable {
+struct PulseConditionGrowth: Sendable, Identifiable, Codable {
     let condition: String
     let yearFrom: Int
     let yearTo: Int
@@ -749,6 +879,12 @@ struct DashboardStats: Sendable {
     }
 }
 
+struct StatusCount: Identifiable, Sendable, Hashable, Codable {
+    let status: String
+    let count: Int
+    var id: String { status }
+}
+
 // MARK: - Recommendations
 
 /// A recruiting study with its nearest site inside the user’s radius.
@@ -803,7 +939,7 @@ enum MatchQuality: String, Sendable {
 enum TrialDataError: LocalizedError {
     case databaseNotFound
     case openFailed(String)
-    /// `user_version` outside the client’s supported inclusive range (currently v13–v14).
+    /// `user_version` outside the client’s supported inclusive range (currently v15–v16).
     case unsupportedSchema(found: Int64, minimum: Int64, maximum: Int64)
     case notReady
 

@@ -198,6 +198,8 @@ struct NearbyStudiesView: View {
 
     @State private var filter = TrialFilter(status: "RECRUITING")
     @State private var results: [NearbyTrial] = []
+    /// Every match inside the radius; `results` holds the nearest 400.
+    @State private var totalNearby = 0
     @State private var isLoading = true
     @State private var showingFilters = false
     @State private var showingPlacePicker = false
@@ -377,12 +379,14 @@ struct NearbyStudiesView: View {
     private var filterBar: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text(isLoading ? "Searching…" : "\(results.count.formatted()) nearby")
+                Text(isLoading ? "Searching…" : nearbyCountText)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .contentTransition(.numericText())
                 Spacer(minLength: 0)
-                Text("Within \(radiusMiles) mi")
+                Text(LocationService.isAnywhereInCountry(radiusMiles)
+                     ? "Anywhere in the country"
+                     : "Within \(radiusMiles) mi")
                     .font(.caption)
                     .foregroundStyle(.tertiary)
             }
@@ -440,6 +444,11 @@ struct NearbyStudiesView: View {
         .overlay(alignment: .bottom) { Divider().opacity(0.35) }
     }
 
+    private var nearbyCountText: String {
+        guard totalNearby > results.count else { return "\(results.count.formatted()) nearby" }
+        return "\(totalNearby.formatted()) nearby · nearest \(results.count.formatted()) shown"
+    }
+
     private var canRankByProfile: Bool {
         smartRecommendationsEnabled
             && profile?.isCompleteForMatching == true
@@ -467,6 +476,7 @@ struct NearbyStudiesView: View {
     private func reload() async {
         guard let coordinate = activeCoordinate else {
             results = []
+            totalNearby = 0
             isLoading = false
             return
         }
@@ -475,17 +485,17 @@ struct NearbyStudiesView: View {
         loadProfile()
 
         filter.status = "RECRUITING"
-        let radiusMeters = Double(radiusMiles) * NearbyDistance.metersPerMile
         var queryFilter = filter
         queryFilter.status = "RECRUITING"
-        let hits = await data.nearbyRecruiting(
+        let found = await data.nearbyRecruitingForRadius(
+            miles: radiusMiles,
             latitude: coordinate.latitude,
             longitude: coordinate.longitude,
-            radiusMeters: radiusMeters,
             filter: queryFilter,
             countryHint: queryFilter.country == nil ? activeCountryHint : nil,
             limit: 400
         )
+        let hits = found.trials
         let ranked: [NearbyTrial]
         if canRankByProfile && !preferNearest {
             ranked = ai.rankNearby(hits, profile: profile)
@@ -499,6 +509,7 @@ struct NearbyStudiesView: View {
             }
         }
         results = ranked
+        totalNearby = found.total
         isLoading = false
 
         let focus = pendingFocusNctId ?? focusedNctId
@@ -526,10 +537,11 @@ struct NearbyStudiesView: View {
         var coords = items.prefix(40).compactMap(\.site.coordinate)
         coords.append(user)
         guard let region = regionFitting(coords) else {
+            let spanMiles = LocationService.isAnywhereInCountry(radiusMiles) ? 250.0 : Double(radiusMiles)
             cameraPosition = .region(MKCoordinateRegion(
                 center: user,
-                latitudinalMeters: Double(radiusMiles) * NearbyDistance.metersPerMile * 2,
-                longitudinalMeters: Double(radiusMiles) * NearbyDistance.metersPerMile * 2
+                latitudinalMeters: spanMiles * NearbyDistance.metersPerMile * 2,
+                longitudinalMeters: spanMiles * NearbyDistance.metersPerMile * 2
             ))
             return
         }

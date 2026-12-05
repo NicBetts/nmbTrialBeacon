@@ -13,6 +13,7 @@
 //
 
 import Foundation
+import SwiftData
 import SwiftUI
 
 @MainActor
@@ -34,6 +35,42 @@ final class TrialDataService {
     /// — it gets its own connection so it can never hold up the list.
     private let countStore = TrialStore()
     private var countStoreReady = false
+    /// Two more copies of the 3.5 GB file. Opened after the first Home page so
+    /// they don't compete with that load.
+    private var didStartAuxiliaryOpen = false
+    /// The bundled database does not change during a run. Home reads this
+    /// instead of counting again every time the tab appears.
+    private var trialsForMeKey: String?
+    private var trialsForMeCounts: [StatusCount] = []
+
+    func rememberStatusCounts(_ counts: [StatusCount], cacheKey: String) {
+        trialsForMeKey = cacheKey
+        trialsForMeCounts = counts
+    }
+
+    /// Search and count connections. Opened after the UI is up.
+    func openAuxiliaryConnectionsIfNeeded() async {
+        guard !didStartAuxiliaryOpen else { return }
+        didStartAuxiliaryOpen = true
+        let auxiliary = PerfTrace.shared.mark()
+        do {
+            try await PerfTrace.shared.measure("Open search connection") {
+                try await searchStore.open(role: .auxiliary)
+            }
+            searchStoreReady = true
+        } catch {
+            print("⚠️ [TrialDataService] search connection unavailable: \(error.localizedDescription)")
+        }
+        do {
+            try await PerfTrace.shared.measure("Open count connection") {
+                try await countStore.open(role: .auxiliary)
+            }
+            countStoreReady = true
+        } catch {
+            print("⚠️ [TrialDataService] count connection unavailable: \(error.localizedDescription)")
+        }
+        PerfTrace.shared.finish("Startup · auxiliary connections", since: auxiliary)
+    }
 
     enum Status: Equatable {
         case loading
@@ -110,47 +147,55 @@ final class TrialDataService {
         return Calendar.current.dateComponents([.day], from: snapshot, to: Date()).day
     }
 
+    /// "Recent" means relative to the registry snapshot, not the device clock —
+    /// same anchor as the store's `…WithinDays` filters.
+    var recencyAnchor: Date { stats?.sourceSnapshotDate ?? Date() }
+
     private init() {}
 
     // MARK: - Startup
 
-    func start() async {
+    func start(userContainer: ModelContainer) async {
         status = .loading
+        let startup = PerfTrace.shared.mark()
         do {
-            try await store.open()
-            stats = await store.dashboardStats()
-            supportsTrialResults = await store.hasTrialResults
-            supportsCollaborators = await store.hasCollaborators
-            // v9: lead sponsors always queryable; collaborators when tables exist.
-            // v10: unified organisation tables when present.
-            supportsOrganisations = true
-            supportsCanonicalSites = await store.hasSites
-            supportsSites = true
-            supportsPublications = await store.hasPublications
-            supportsFdaDrugs = await store.hasFdaDrugs
-            supportsTrialDrug = await store.hasTrialDrug
-            supportsPopularCondition = await store.hasPopularCondition
-            supportsLookupIntervention = await store.hasLookupIntervention
-            supportsPopularIntervention = await store.hasPopularIntervention
-            capabilityReport = await store.capabilityReport
-            await loadLookups()
+            try await PerfTrace.shared.measure("Open primary database") {
+                try await store.open()
+            }
+            await PerfTrace.shared.measure("Read capability flags") {
+                stats = await store.dashboardStats()
+                supportsTrialResults = await store.hasTrialResults
+                supportsCollaborators = await store.hasCollaborators
+                // v9: lead sponsors always queryable; collaborators when tables exist.
+                // v10: unified organisation tables when present.
+                supportsOrganisations = true
+                supportsCanonicalSites = await store.hasSites
+                supportsSites = true
+                supportsPublications = await store.hasPublications
+                supportsFdaDrugs = await store.hasFdaDrugs
+                supportsTrialDrug = await store.hasTrialDrug
+                supportsPopularCondition = await store.hasPopularCondition
+                supportsLookupIntervention = await store.hasLookupIntervention
+                supportsPopularIntervention = await store.hasPopularIntervention
+            }
+            await PerfTrace.shared.measure("Load lookup menus") {
+                await loadLookups()
+            }
             status = .ready
+            PerfTrace.shared.finish("Startup · ready for UI", since: startup)
 
-            // Non-fatal: if a secondary connection fails, that work falls back
-            // to the primary store.
-            do {
-                try await searchStore.open(role: .auxiliary)
-                searchStoreReady = true
-            } catch {
-                print("⚠️ [TrialDataService] search connection unavailable: \(error.localizedDescription)")
+            // The UI is up. Repair and the extra connections must not sit on
+            // the "Opening trials database" screen.
+            await PerfTrace.shared.measure("Repair saved identities") {
+                await EntityIdentityRepair.run(container: userContainer, store: store)
             }
-            do {
-                try await countStore.open(role: .auxiliary)
-                countStoreReady = true
-            } catch {
-                print("⚠️ [TrialDataService] count connection unavailable: \(error.localizedDescription)")
-            }
+            await openAuxiliaryConnectionsIfNeeded()
+            let reportStore = countStoreReady ? countStore : store
+            capabilityReport = await reportStore.publishCapabilityReport()
+            await store.loadTrialDrugCatalogNorms()
+            if searchStoreReady { await searchStore.loadTrialDrugCatalogNorms() }
         } catch {
+            PerfTrace.shared.finish("Startup · failed", since: startup)
             status = .failed(error.localizedDescription)
             print("❌ [TrialDataService] \(error.localizedDescription)")
         }
@@ -209,17 +254,24 @@ final class TrialDataService {
         await store.discoverInterventionCount()
     }
 
+    /// Counts are those of the Interventions search each row opens.
     func popularInterventions(limit: Int = 50) async -> [InterventionLookupValue] {
-        await (searchStoreReady ? searchStore : store).popularInterventions(limit: limit)
+        let target = searchStoreReady ? searchStore : store
+        return await target.withInterventionSearchCounts(target.popularInterventions(limit: limit))
     }
 
+    /// Counts are those of the Interventions search each row opens.
     func searchInterventions(_ query: String, limit: Int = 80) async -> [InterventionLookupValue] {
-        await (searchStoreReady ? searchStore : store).searchInterventions(query, limit: limit)
+        let target = searchStoreReady ? searchStore : store
+        return await target.withInterventionSearchCounts(target.searchInterventions(query, limit: limit))
     }
 
     /// Drugs@FDA ingredients with at least one `trial_drug` link (Discover Interventions filter).
     func trialLinkedFdaDrugs(query: String = "", limit: Int = 5_000) async -> [InterventionLookupValue] {
-        await (searchStoreReady ? searchStore : store).trialLinkedFdaDrugs(query: query, limit: limit)
+        let mark = PerfTrace.shared.mark()
+        let rows = await (searchStoreReady ? searchStore : store).trialLinkedFdaDrugs(query: query, limit: limit)
+        PerfTrace.shared.finish("Drugs@FDA list", since: mark, detail: "\(rows.count) rows")
+        return rows
     }
 
     /// Schema v9: organisation search via `collaborator_fts` (falls back to LIKE).
@@ -234,11 +286,21 @@ final class TrialDataService {
     /// the `lookup_*.display` columns rather than being hardcoded in the app.
     func displayName(for chip: TrialFilter.Chip) -> String {
         if chip.kind == .organisation {
-            return organisationNames[chip.rawValue] ?? "Organisation"
+            if let known = organisationNames[chip.rawValue] { return known }
+            // A numeric raw value is a rowid, not a name. A canonical name is already readable.
+            if Int64(chip.rawValue) != nil { return "Organisation" }
+            return chip.rawValue
         }
         if chip.kind == .collaborators {
             if chip.rawValue.hasSuffix(" collaborators") { return chip.rawValue }
             return collaboratorNames[chip.rawValue] ?? chip.rawValue
+        }
+        if chip.kind == .gender {
+            let base = genders.first { $0.value == chip.rawValue }?.display ?? chip.rawValue
+            return chip.includesAllSexes ? "\(base) or all sexes" : base
+        }
+        if chip.kind == .ageYears {
+            return "Age \(chip.rawValue)"
         }
         guard let dimension = chip.kind.dimension else { return chip.rawValue }
         let values: [LookupValue]
@@ -266,21 +328,82 @@ final class TrialDataService {
 
     // MARK: - Query passthroughs
 
+    func persistentOrganisationKey(for ref: OrganisationRef) async -> String {
+        await store.persistentOrganisationKey(for: ref)
+    }
+
+    func persistentSiteKey(for ref: SiteRef) async -> String {
+        await store.persistentSiteKey(for: ref)
+    }
+
+    /// Fills natural keys from the current row ids so a saved filter survives the next rebuild.
+    func stabilize(_ filter: TrialFilter) async -> TrialFilter {
+        await store.stabilize(filter)
+    }
+
     func count(filter: TrialFilter) async -> Int {
         await (countStoreReady ? countStore : store).count(filter: filter)
     }
 
+    func containedNCTIds(_ ids: [String]) async -> Set<String> {
+        await store.containedNCTIds(ids)
+    }
+
+    func randomActiveNCTId() async -> String? {
+        await store.randomActiveNCTId()
+    }
+
+    func cachedStatusCounts(for cacheKey: String) -> [StatusCount]? {
+        guard cacheKey == trialsForMeKey else { return nil }
+        return trialsForMeCounts
+    }
+
+    func statusCounts(filter: TrialFilter, cacheKey: String) async -> [StatusCount] {
+        if cacheKey == trialsForMeKey { return trialsForMeCounts }
+        let mark = PerfTrace.shared.mark()
+        let rows = await (countStoreReady ? countStore : store).statusCounts(filter: filter)
+        let total = rows.reduce(0) { $0 + $1.count }
+        PerfTrace.shared.finish("Home · trials for me", since: mark, detail: "\(total) studies")
+        trialsForMeKey = cacheKey
+        trialsForMeCounts = rows
+        return rows
+    }
+
     func page(filter: TrialFilter, sort: TrialSort, after cursor: TrialCursor?, limit: Int) async -> [TrialSummary] {
-        await store.page(filter: filter, sort: sort, after: cursor, limit: limit)
+        let mark = PerfTrace.shared.mark()
+        let rows = await store.page(filter: filter, sort: sort, after: cursor, limit: limit)
+        if cursor == nil {
+            PerfTrace.shared.finish(
+                "Trial browse",
+                since: mark,
+                detail: "\(sort.rawValue) · \(rows.count) rows"
+            )
+        }
+        return rows
     }
 
     func search(_ query: String, scope: TrialSearchScope = .all,
                 filter: TrialFilter, sort: TrialSort = .relevance,
                 offset: Int, limit: Int) async -> [TrialSummary] {
-        guard searchStoreReady else {
-            return await store.search(query, scope: scope, filter: filter, sort: sort, offset: offset, limit: limit)
+        let mark = PerfTrace.shared.mark()
+        let rows: [TrialSummary]
+        if searchStoreReady {
+            rows = await searchStore.search(query, scope: scope, filter: filter, sort: sort, offset: offset, limit: limit)
+        } else {
+            rows = await store.search(query, scope: scope, filter: filter, sort: sort, offset: offset, limit: limit)
         }
-        return await searchStore.search(query, scope: scope, filter: filter, sort: sort, offset: offset, limit: limit)
+        let snippet = query.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40)
+        PerfTrace.shared.finish(
+            "Trial search",
+            since: mark,
+            detail: "“\(snippet)” offset \(offset) · \(rows.count) rows"
+        )
+        return rows
+    }
+
+    /// Total trials an unfiltered search returns (FTS index only; milliseconds).
+    func searchMatchCount(_ query: String, scope: TrialSearchScope = .all) async -> Int? {
+        await (countStoreReady ? countStore : store).searchMatchCount(query, scope: scope)
     }
 
     /// Abandons a search still running from a previous keystroke. Call this
@@ -291,6 +414,27 @@ final class TrialDataService {
 
     func detail(nctId: String) async -> TrialDetail? {
         await store.detail(nctId: nctId)
+    }
+
+    /// A description fetched earlier for this snapshot. Nil when the file has
+    /// moved on, so a new database does not keep the old text.
+    func cachedHeldDescription(nctId: String) -> String? {
+        HeldDescriptionStore.text(nctId: nctId, snapshot: descriptionSnapshot)
+    }
+
+    /// User-asked fetch. Does not run as part of opening the study.
+    func fetchHeldDescription(nctId: String) async throws -> String {
+        let config = await store.descriptionFetchConfig()
+        let template = config.template?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let path = config.path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !template.isEmpty, !path.isEmpty else { throw HeldDescriptionError.unavailable }
+        let text = try await HeldDescriptionFetch.load(nctId: nctId, template: template, path: path)
+        HeldDescriptionStore.save(nctId: nctId, text: text, snapshot: descriptionSnapshot)
+        return text
+    }
+
+    private var descriptionSnapshot: TimeInterval {
+        stats?.sourceSnapshotDate?.timeIntervalSince1970 ?? 0
     }
 
     /// Schema v13 Trial Detail enrichment — empty when unsupported or unfilled.
@@ -327,7 +471,14 @@ final class TrialDataService {
     }
 
     func topLeadSponsors(activeOnly: Bool, limit: Int = 10) async -> [DimensionCount] {
-        await store.topLeadSponsors(activeOnly: activeOnly, limit: limit)
+        let mark = PerfTrace.shared.mark()
+        let rows = await store.topLeadSponsors(activeOnly: activeOnly, limit: limit)
+        PerfTrace.shared.finish(
+            "Lead sponsors",
+            since: mark,
+            detail: "\(activeOnly ? "active" : "all") · limit \(limit)"
+        )
+        return rows
     }
 
     /// Top lead sponsors for the filter menu (empty query) or substring search.
@@ -409,8 +560,14 @@ final class TrialDataService {
     }
 
     func organisationDetail(ref: OrganisationRef) async -> OrganisationDetail? {
+        let mark = PerfTrace.shared.mark()
         let detail = await store.organisationDetail(ref: ref)
         if let detail { organisationNames[detail.id] = detail.summary.displayName }
+        PerfTrace.shared.finish(
+            "Organisation · detail",
+            since: mark,
+            detail: detail?.summary.displayName ?? "missing"
+        )
         return detail
     }
 
@@ -425,7 +582,14 @@ final class TrialDataService {
     /// Distinct facilities when site tables exist; `nil` means fall back to
     /// `organisation.site_count` (study-site instances) with a clearer label.
     func organisationUniqueSiteCount(ref: OrganisationRef) async -> Int? {
-        await store.organisationUniqueSiteCount(ref: ref)
+        let mark = PerfTrace.shared.mark()
+        let count = await store.organisationUniqueSiteCount(ref: ref)
+        PerfTrace.shared.finish(
+            "Organisation · unique sites",
+            since: mark,
+            detail: count.map { "\($0.formatted()) sites" } ?? "unavailable"
+        )
+        return count
     }
 
     func organisationRecentStudies(ref: OrganisationRef, limit: Int = 5) async -> [TrialSummary] {
@@ -434,7 +598,10 @@ final class TrialDataService {
 
     /// Schema v13+: recent distinct publications across the org’s related trials.
     func organisationRecentPublications(ref: OrganisationRef, limit: Int = 8) async -> [TrialPublication] {
-        await store.organisationRecentPublications(ref: ref, limit: limit)
+        let mark = PerfTrace.shared.mark()
+        let rows = await store.organisationRecentPublications(ref: ref, limit: limit)
+        PerfTrace.shared.finish("Organisation · publications", since: mark, detail: "\(rows.count) rows")
+        return rows
     }
 
     /// Schema v13+: recent distinct publications across trials that ran at this site.
@@ -467,6 +634,14 @@ final class TrialDataService {
         await (searchStoreReady ? searchStore : store).highActivitySites(limit: limit)
     }
 
+    func nearbySitesInCountry(
+        latitude: Double, longitude: Double, country: String?, limit: Int = 80
+    ) async -> [SiteSummary] {
+        await (searchStoreReady ? searchStore : store).nearbySitesInCountry(
+            latitude: latitude, longitude: longitude, country: country, limit: limit
+        )
+    }
+
     func nearbySites(
         latitude: Double, longitude: Double, radiusMeters: Double, limit: Int = 80
     ) async -> [SiteSummary] {
@@ -476,7 +651,10 @@ final class TrialDataService {
     }
 
     func siteCities(limit: Int = 80) async -> [SiteCityGroup] {
-        await (searchStoreReady ? searchStore : store).siteCities(limit: limit)
+        let mark = PerfTrace.shared.mark()
+        let rows = await (searchStoreReady ? searchStore : store).siteCities(limit: limit)
+        PerfTrace.shared.finish("Site cities", since: mark, detail: "\(rows.count) rows")
+        return rows
     }
 
     func siteCountries(limit: Int = 80) async -> [SiteCountryGroup] {
@@ -492,7 +670,14 @@ final class TrialDataService {
     }
 
     func siteDetail(ref: SiteRef) async -> SiteDetail? {
-        await store.siteDetail(ref: ref)
+        let mark = PerfTrace.shared.mark()
+        let detail = await store.siteDetail(ref: ref)
+        PerfTrace.shared.finish(
+            "Site · detail",
+            since: mark,
+            detail: detail?.summary.displayName ?? "missing"
+        )
+        return detail
     }
 
     func siteTopConditions(ref: SiteRef, limit: Int = 8) async -> [SiteConditionCount] {
@@ -511,6 +696,70 @@ final class TrialDataService {
 
     /// Recruiting studies with a site inside `radiusMeters`. Prefer the search
     /// connection so a multi-second country scan never blocks list paging.
+    func patientRecruitingStudy(
+        filter: TrialFilter,
+        latitude: Double?,
+        longitude: Double?,
+        radiusMeters: Double
+    ) async -> PatientStudyPick? {
+        let mark = PerfTrace.shared.mark()
+        let pick = await store.patientRecruitingStudy(
+            filter: filter,
+            latitude: latitude,
+            longitude: longitude,
+            radiusMeters: radiusMeters
+        )
+        PerfTrace.shared.finish("Home · patient study", since: mark, detail: pick?.trial.nctId ?? "none")
+        return pick
+    }
+
+    /// Mile radius, or anywhere in the country when the saved radius is the open choice.
+    func nearbyRecruitingForRadius(
+        miles: Int,
+        latitude: Double,
+        longitude: Double,
+        filter: TrialFilter = TrialFilter(),
+        countryHint: String? = nil,
+        limit: Int
+    ) async -> (trials: [NearbyTrial], total: Int) {
+        if LocationService.isAnywhereInCountry(miles) {
+            if limit == 0 {
+                var narrowed = filter
+                narrowed.status = "RECRUITING"
+                if narrowed.country == nil, let countryHint, !countryHint.isEmpty {
+                    narrowed.country = countryHint
+                }
+                let total = await count(filter: narrowed)
+                return ([], total)
+            }
+            // Indexed boxes, widening until the list fills. A country-wide
+            // distance sort walked every site and held Home for about a minute.
+            let steps = [50, 200, 600, 1500]
+            var last: (trials: [NearbyTrial], total: Int) = ([], 0)
+            for step in steps {
+                last = await nearbyRecruitingWithTotal(
+                    latitude: latitude,
+                    longitude: longitude,
+                    radiusMeters: Double(step) * NearbyDistance.metersPerMile,
+                    filter: filter,
+                    countryHint: countryHint,
+                    limit: limit
+                )
+                if last.trials.count >= limit { break }
+            }
+            return last
+        }
+        let meters = Double(miles) * NearbyDistance.metersPerMile
+        return await nearbyRecruitingWithTotal(
+            latitude: latitude,
+            longitude: longitude,
+            radiusMeters: meters,
+            filter: filter,
+            countryHint: countryHint,
+            limit: limit
+        )
+    }
+
     func nearbyRecruiting(
         latitude: Double,
         longitude: Double,
@@ -519,7 +768,8 @@ final class TrialDataService {
         countryHint: String? = nil,
         limit: Int = 200
     ) async -> [NearbyTrial] {
-        await (searchStoreReady ? searchStore : store).nearbyRecruiting(
+        let mark = PerfTrace.shared.mark()
+        let rows = await (searchStoreReady ? searchStore : store).nearbyRecruiting(
             latitude: latitude,
             longitude: longitude,
             radiusMeters: radiusMeters,
@@ -527,5 +777,33 @@ final class TrialDataService {
             countryHint: countryHint,
             limit: limit
         )
+        PerfTrace.shared.finish("Nearby recruiting", since: mark, detail: "limit \(limit) · \(rows.count) rows")
+        return rows
+    }
+
+    /// Nearest `limit` studies plus the total inside the radius, from one pass.
+    func nearbyRecruitingWithTotal(
+        latitude: Double,
+        longitude: Double,
+        radiusMeters: Double,
+        filter: TrialFilter = TrialFilter(),
+        countryHint: String? = nil,
+        limit: Int
+    ) async -> (trials: [NearbyTrial], total: Int) {
+        let mark = PerfTrace.shared.mark()
+        let result = await (searchStoreReady ? searchStore : store).nearbyRecruitingResult(
+            latitude: latitude,
+            longitude: longitude,
+            radiusMeters: radiusMeters,
+            filter: filter,
+            countryHint: countryHint,
+            limit: limit
+        )
+        PerfTrace.shared.finish(
+            "Nearby recruiting",
+            since: mark,
+            detail: "limit \(limit) · \(result.total.formatted()) in range"
+        )
+        return result
     }
 }

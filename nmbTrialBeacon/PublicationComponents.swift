@@ -142,7 +142,7 @@ struct PublicationRow: View {
             parts.append(journal)
         }
         if let date = publication.publicationDate {
-            parts.append(date.formattedWithUserPreference())
+            parts.append(date.formattedUTCDateWithUserPreference())
         } else if let year = publication.publicationYear {
             parts.append(String(year))
         }

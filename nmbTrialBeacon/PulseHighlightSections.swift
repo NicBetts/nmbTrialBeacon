@@ -141,28 +141,21 @@ struct PulseInterestingTrialSection: View {
 // MARK: - Research Momentum (condition growth)
 
 struct PulseResearchMomentumSection: View {
-    @Environment(TrialDataService.self) private var data
+    var growth: [PulseConditionGrowth] = []
+    var tablePresent = false
+
     @Environment(\.homeLandscapeLayout) private var landscapeLayout
-    @State private var growth: [PulseConditionGrowth] = []
-    @State private var tablePresent = false
-    @State private var loading = true
 
     private var columns: [GridItem] {
         let count = landscapeLayout ? 3 : 2
         return Array(repeating: GridItem(.flexible(), spacing: 10), count: count)
     }
     private let imageHeight: CGFloat = 72
-    private let gridLimit = 6
-    private let minGrowthRatio = 2.0
 
     @ViewBuilder
     var body: some View {
         Group {
-            if loading && growth.isEmpty && !tablePresent {
-                momentumChrome {
-                    PulseLoadingRow()
-                }
-            } else if !displayedGrowth.isEmpty {
+            if !displayedGrowth.isEmpty {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Research Momentum")
                         .font(.title2.bold())
@@ -180,7 +173,7 @@ struct PulseResearchMomentumSection: View {
                         }
                     }
                 }
-            } else if !loading && !tablePresent {
+            } else if !tablePresent {
                 momentumChrome {
                     PulsePlaceholder(
                         title: "Waiting on database",
@@ -190,7 +183,6 @@ struct PulseResearchMomentumSection: View {
             }
             // Filtered empty (nothing > 2×) → hide the section.
         }
-        .task { await load() }
     }
 
     /// Drop a trailing partial row so 2-col (portrait) and 3-col (landscape) both look even.
@@ -252,21 +244,6 @@ struct PulseResearchMomentumSection: View {
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
         )
         .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-    }
-
-    private func load() async {
-        loading = true
-        defer { loading = false }
-        await data.waitUntilReady()
-        let caps = await data.pulseCapabilities()
-        tablePresent = caps.conditionGrowth
-        let raw = await data.pulseConditionGrowth(limit: 24)
-        let qualified = raw.filter { row in
-            guard let ratio = row.growthRatio, ratio.isFinite else { return false }
-            return ratio > minGrowthRatio
-        }
-        let next = Array(qualified.prefix(gridLimit))
-        growth = next
     }
 
     private func growthLabel(_ row: PulseConditionGrowth) -> String {

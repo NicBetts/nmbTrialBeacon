@@ -30,7 +30,7 @@ struct DiscoverMatchingTrialsMockup: View {
     private let perCondition = 5
     private let collapsedConditionLimit = 3
     private let expandedConditionCap = 5
-    private let cardHeight: CGFloat = 108
+    private let cardHeight: CGFloat = 156
 
     var body: some View {
         let conditions = profile?.conditionsOfInterest.map(\.name) ?? []
@@ -89,6 +89,9 @@ struct DiscoverMatchingTrialsMockup: View {
             conditions,
             p?.country ?? "",
             p?.ageRange ?? "",
+            String(p?.ageYears ?? -1),
+            p?.studyTypeInterest ?? "",
+            p?.wantsHealthyVolunteerStudies == true ? "healthy" : "",
             p?.gender ?? ""
         ].joined(separator: "#")
     }
@@ -188,6 +191,11 @@ struct DiscoverMatchingTrialsMockup: View {
                 .lineLimit(3)
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
+            Text(matchCaption(for: trial))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(4)
+                .multilineTextAlignment(.leading)
         }
         .padding(12)
         .frame(maxWidth: .infinity, minHeight: cardHeight, maxHeight: cardHeight, alignment: .topLeading)
@@ -216,13 +224,34 @@ struct DiscoverMatchingTrialsMockup: View {
         )
     }
 
+    private func matchCaption(for trial: TrialSummary) -> String {
+        var applied: [String] = []
+        if profile?.ageYears != nil { applied.append("age") }
+        else if let age = profile?.ageRange, !age.isEmpty { applied.append("age group") }
+        if let study = profile?.studyTypeInterest, !study.isEmpty { applied.append("study type") }
+        if profile?.wantsHealthyVolunteerStudies == true { applied.append("healthy volunteers") }
+        let sex = profile?.gender?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased() ?? ""
+        let includesAllSexes = sex == "MALE" || sex == "FEMALE"
+        if let country = profile?.country, !country.isEmpty { applied.append("country") }
+        let interest: String
+        if let condition = trial.primaryCondition, !condition.isEmpty {
+            interest = "Matches your saved interest in \(condition)."
+        } else {
+            interest = "Matches a saved interest."
+        }
+        let extra = applied.isEmpty
+            ? ""
+            : " \(applied.joined(separator: ", ").capitalized) \(applied.count == 1 ? "was" : "were") also applied."
+        let sexes = includesAllSexes ? " Studies listed as all sexes are included." : ""
+        return interest + extra + sexes + " Eligibility criteria were not compared."
+    }
+
     private func filter(for condition: String) -> TrialFilter {
-        var f = TrialFilter()
+        var f = profile?.patientListFilter() ?? TrialFilter()
         f.conditions = [condition]
         f.activeOnly = true
-        if let country = profile?.country, !country.isEmpty { f.country = country }
-        if let age = profile?.ageRange, !age.isEmpty { f.ageRange = age }
-        if let gender = profile?.gender, !gender.isEmpty { f.gender = gender }
         return f
     }
 

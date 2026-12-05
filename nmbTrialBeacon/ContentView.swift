@@ -79,6 +79,34 @@ final class AppRouter {
     }
 }
 
+// MARK: - Trials-for-me count cache
+
+/// The slow part of Patient home: the status totals. Featured and Nearby are not stored here.
+private enum TrialsForMeCountCache {
+    struct File: Codable {
+        var token: String
+        var counts: [StatusCount]
+    }
+
+    private static var url: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("trialbeacon-trials-for-me.json")
+    }
+
+    static func read(matching token: String) -> [StatusCount]? {
+        guard let data = try? Data(contentsOf: url),
+              let file = try? JSONDecoder().decode(File.self, from: data),
+              file.token == token else { return nil }
+        return file.counts
+    }
+
+    static func write(token: String, counts: [StatusCount]) {
+        let file = File(token: token, counts: counts)
+        guard let data = try? JSONEncoder().encode(file) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+}
+
 // MARK: - Home
 
 struct HomeView: View {
@@ -97,18 +125,30 @@ struct HomeView: View {
     private var watchlist: [WatchlistItem]
 
     @AppStorage("nearbyRadiusMiles") private var nearbyRadiusMiles = LocationService.defaultRadiusMiles
+    @AppStorage(HomeFocus.storageKey) private var homeFocusRaw = HomeFocus.research.rawValue
     @AppStorage("featuredTrialLog") private var featuredTrialLog = ""
 
     @State private var profile: UserProfile?
     @State private var showingDataStatus = false
     @State private var showingPulse = false
-    @State private var nearbySpotlight: NearbyTrial?
+    @State private var viewportSize: CGSize = .zero
     @State private var featured: FeaturedTrialPick?
+    @State private var nearbySpotlight: NearbyTrial?
+    @State private var patientStudy: PatientStudyPick?
+    @State private var patientCounts: [StatusCount] = []
+    @State private var patientCountsLoaded = false
+    @State private var nearbyEmptyMessage: String?
+    @State private var nearbyLoading = false
     @State private var onThisDay: PulseOnThisDay?
     @State private var interestingTrial: PulseInterestingTrial?
-    @State private var pulseTablesPresent = (onThisDay: false, interesting: false)
+    @State private var pulseOnThisDayPresent = false
+    @State private var pulseInterestingPresent = false
     @State private var articlesLoading = true
-    @State private var viewportSize: CGSize = .zero
+    @State private var patientArticlesReady = false
+    @State private var researcherArticlesReady = false
+    @State private var activity: PulseRecentActivity?
+    @State private var momentum: [PulseConditionGrowth] = []
+    @State private var momentumPresent = false
 
     private var resolvedProfile: UserProfile? { profile ?? userProfiles.first }
 
@@ -127,14 +167,18 @@ struct HomeView: View {
                         DataFreshnessBanner(daysOld: days)
                     }
 
-                    if useLandscapeHome {
-                        landscapeEditorialGrid
+                    if homeIsReady {
+                        homeContent
+                        RegistrySearchProbeSection(profile: resolvedProfile)
                     } else {
-                        portraitEditorialStack
+                        VStack(spacing: 14) {
+                            ProgressView()
+                            Text("Loading Home")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 320)
                     }
-
-                    DashboardCardsSection()
-                    PulseResearchMomentumSection()
                 }
                 .padding()
             }
@@ -143,16 +187,18 @@ struct HomeView: View {
             .scrollEdgeEffectStyle(.soft, for: .top)
             .scrollEdgeEffectStyle(.soft, for: .bottom)
             .navigationTitle("TrialBeacon")
-            .navigationSubtitle("\(data.totalTrials.formatted()) trials")
+            .navigationSubtitle(homeModeLabel)
             .trialNavigationDestinations()
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        showingPulse = true
-                    } label: {
-                        Image(systemName: "waveform.path.ecg")
+                    if !isPatientHome {
+                        Button {
+                            showingPulse = true
+                        } label: {
+                            Image(systemName: "waveform.path.ecg")
+                        }
+                        .accessibilityLabel("Clinical Research Pulse")
                     }
-                    .accessibilityLabel("Clinical Research Pulse")
 
                     Button {
                         showingDataStatus = true
@@ -176,10 +222,15 @@ struct HomeView: View {
             .task {
                 loadProfile()
                 location.prepare()
-                await ai.precalculateRecommendations(for: resolvedProfile)
             }
             .task(id: homeArticlesToken) {
                 await loadHomeArticles()
+            }
+            .task(id: trialsForMeToken) {
+                await loadTrialsForMeCounts()
+            }
+            .task(id: nearbyToken) {
+                await loadNearby()
             }
         }
         // Measure the navigation canvas (window), not ScrollView content height —
@@ -191,26 +242,50 @@ struct HomeView: View {
         }
     }
 
+    @ViewBuilder
+    private var homeContent: some View {
+        if isPatientHome {
+            let hasConditions = !(resolvedProfile?.conditionsOfInterest.isEmpty ?? true)
+            TrialsForMeSection(profile: resolvedProfile, counts: patientCounts, loaded: patientCountsLoaded)
+            if hasConditions, patientStudy != nil {
+                PatientStudySection(pick: patientStudy)
+            }
+            if hasConditions {
+                if let nearbySpotlight {
+                    HomeRecruitingNearYouSection(spotlight: nearbySpotlight)
+                } else if nearbyLoading {
+                    nearbyLoadingCard
+                } else if let nearbyEmptyMessage {
+                    patientNearbyEmptyCard(message: nearbyEmptyMessage)
+                }
+            }
+        } else {
+            if useLandscapeHome {
+                landscapeEditorialGrid
+            } else {
+                portraitEditorialStack
+            }
+            DashboardCardsSection(activity: activity)
+            PulseResearchMomentumSection(growth: momentum, tablePresent: momentumPresent)
+        }
+    }
+
     /// iPhone / iPad portrait — one editorial column (existing order).
     @ViewBuilder
     private var portraitEditorialStack: some View {
         if let featured {
             FeaturedTrialSection(pick: featured)
         }
-        // Only insert when we have a hit — an empty LazyVStack child never lays
-        // out, so its `.task` would never run (and would never request location).
-        if let nearbySpotlight {
-            HomeRecruitingNearYouSection(spotlight: nearbySpotlight)
-        }
+        nearbySlot
         PulseOnThisDaySection(
             item: onThisDay,
             loading: articlesLoading,
-            tablePresent: pulseTablesPresent.onThisDay
+            tablePresent: pulseOnThisDayPresent
         )
         PulseInterestingTrialSection(
             item: interestingTrial,
             loading: articlesLoading,
-            tablePresent: pulseTablesPresent.interesting
+            tablePresent: pulseInterestingPresent
         )
     }
 
@@ -221,22 +296,20 @@ struct HomeView: View {
                 if let featured {
                     FeaturedTrialSection(pick: featured)
                 }
-                if let nearbySpotlight {
-                    HomeRecruitingNearYouSection(spotlight: nearbySpotlight)
-                }
+                nearbySlot
             }
 
             EqualHeightHStack(spacing: 16) {
                 PulseOnThisDaySection(
                     item: onThisDay,
                     loading: articlesLoading,
-                    tablePresent: pulseTablesPresent.onThisDay
+                    tablePresent: pulseOnThisDayPresent
                 )
                 if interestingTrial != nil || articlesLoading {
                     PulseInterestingTrialSection(
                         item: interestingTrial,
                         loading: articlesLoading,
-                        tablePresent: pulseTablesPresent.interesting
+                        tablePresent: pulseInterestingPresent
                     )
                 }
             }
@@ -246,27 +319,49 @@ struct HomeView: View {
         .accessibilityLabel("Home highlights")
     }
 
+    /// Featured and the other cards. Live GPS is not in here, so a location
+    /// fix does not cancel this load and start it again.
     private var homeArticlesToken: String {
         let p = resolvedProfile
         let conditions = (p?.conditionsOfInterest.map(\.name) ?? []).sorted().joined(separator: ",")
-        let favs = favouriteOrgs.map(\.identityKey).joined(separator: ",")
+        let favs = favouriteOrgs.map(\.identityKey).sorted().joined(separator: ",")
+        let watched = watchlist.map(\.nctId).sorted().joined(separator: ",")
         let city = p?.preferredCity ?? ""
-        let lat = p?.preferredCityLatitude.map { String(format: "%.3f", $0) }
-            ?? location.coordinate.map { String(format: "%.3f", $0.latitude) }
-            ?? "-"
-        let lon = p?.preferredCityLongitude.map { String(format: "%.3f", $0) }
-            ?? location.coordinate.map { String(format: "%.3f", $0.longitude) }
-            ?? "-"
-        let auth = location.isAuthorized
         return [
             FeaturedTrialLog.dayStamp(),
-            "\(auth)|\(city)|\(lat)|\(lon)|\(nearbyRadiusMiles)",
+            homeFocusRaw,
+            "\(city)|\(nearbyRadiusMiles)",
             conditions,
+            p?.gender ?? "",
             p?.ageRange ?? "",
+            String(p?.ageYears ?? -1),
+            p?.studyTypeInterest ?? "",
+            p?.wantsHealthyVolunteerStudies == true ? "healthy" : "",
             p?.country ?? "",
-            String(watchlist.count),
+            watched,
             favs
         ].joined(separator: "#")
+    }
+
+    /// Nearby only. Rounded so a GPS wobble does not reload it.
+    private var nearbyToken: String {
+        let lat = location.coordinate.map { String(format: "%.2f", $0.latitude) } ?? "-"
+        let lon = location.coordinate.map { String(format: "%.2f", $0.longitude) } ?? "-"
+        return "\(homeFocusRaw)|\(nearbyRadiusMiles)|\(location.isAuthorized)|\(lat)|\(lon)"
+    }
+
+    /// Loading Home stays up until Featured and the other non-location cards are ready.
+    private var homeIsReady: Bool {
+        if isPatientHome { return patientArticlesReady && patientCountsLoaded }
+        return researcherArticlesReady
+    }
+
+    /// Status totals. Changes with the profile or the database, not with GPS or the day.
+    private var trialsForMeToken: String {
+        let snapshot = data.stats?.sourceSnapshotDate?.timeIntervalSince1970 ?? 0
+        let database = "\(data.stats?.schemaVersion ?? 0)|\(data.stats?.generatorVersion ?? "")|\(Int(snapshot))"
+        let profile = resolvedProfile.map(patientCountKey) ?? ""
+        return database + "|" + profile
     }
 
     private func loadProfile() {
@@ -275,20 +370,231 @@ struct HomeView: View {
         profile = try? modelContext.fetch(descriptor).first
     }
 
-    /// All article sources start together; collisions are resolved as results arrive.
+    private var isPatientHome: Bool { homeFocusRaw == HomeFocus.forMe.rawValue }
+
+    private var homeModeLabel: String {
+        let name = isPatientHome ? "Patient Mode" : "Researcher Mode"
+        if isPatientHome {
+            guard patientCountsLoaded else { return name }
+            let matches = patientCounts.reduce(0) { $0 + $1.count }
+            let word = matches == 1 ? "trial" : "trials"
+            return "\(name) · \(matches.formatted()) \(word)"
+        }
+        guard data.totalTrials > 0 else { return name }
+        return "\(name) · \(data.totalTrials.formatted())"
+    }
+
+    @ViewBuilder
+    private var nearbySlot: some View {
+        if let nearbySpotlight {
+            HomeRecruitingNearYouSection(spotlight: nearbySpotlight)
+        } else if nearbyLoading {
+            nearbyLoadingCard
+        }
+    }
+
+    private var nearbyLoadingCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Recruiting Near You")
+                .font(.title2.bold())
+            HStack(spacing: 10) {
+                ProgressView()
+                Text("Finding studies near you")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func patientNearbyEmptyCard(message: String) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Recruiting Near You")
+                .font(.title2.bold())
+            Text(message)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    Color(.secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                )
+        }
+    }
+
+    /// Featured and the other cards. Nearby loads on its own so a location
+    /// search cannot hold this up.
     private func loadHomeArticles() async {
+        let token = homeArticlesToken
         articlesLoading = true
+        if isPatientHome {
+            patientArticlesReady = false
+        } else {
+            researcherArticlesReady = false
+        }
         await data.waitUntilReady()
         loadProfile()
+        guard !Task.isCancelled, token == homeArticlesToken else { return }
+        if isPatientHome {
+            featured = nil
+            onThisDay = nil
+            interestingTrial = nil
+            activity = nil
+            momentum = []
+            momentumPresent = false
+            await loadPatientArticles()
+        } else {
+            patientStudy = nil
+            await loadResearcherArticles()
+        }
+    }
 
+    /// Reuses the saved totals unless the profile or the database changed.
+    private func loadTrialsForMeCounts() async {
+        await data.waitUntilReady()
+        loadProfile()
+        guard isPatientHome, let profile = resolvedProfile, !profile.conditionsOfInterest.isEmpty else {
+            patientCounts = []
+            patientCountsLoaded = true
+            return
+        }
+        let token = trialsForMeToken
+        if let cached = data.cachedStatusCounts(for: token) ?? TrialsForMeCountCache.read(matching: token) {
+            data.rememberStatusCounts(cached, cacheKey: token)
+            guard !Task.isCancelled, token == trialsForMeToken else { return }
+            patientCounts = cached
+            patientCountsLoaded = true
+            return
+        }
+        let rows = await data.statusCounts(filter: profile.patientListFilter(), cacheKey: token)
+        guard !Task.isCancelled, token == trialsForMeToken else { return }
+        patientCounts = rows
+        patientCountsLoaded = true
+        TrialsForMeCountCache.write(token: token, counts: rows)
+    }
+
+    /// A short wait so Nearby can use a fix. Featured does not call this.
+    private func waitForLocationFix() async {
+        guard location.isAuthorized, location.coordinate == nil else { return }
+        for _ in 0..<8 {
+            try? await Task.sleep(for: .milliseconds(150))
+            if location.coordinate != nil { return }
+        }
+    }
+
+    /// The patient featured study is the latest recruiting match. The nearest
+    /// site is filled in by Nearby, which does not hold this up.
+    private func loadPatientArticles() async {
+        let token = homeArticlesToken
+        guard let profile = resolvedProfile, !profile.conditionsOfInterest.isEmpty else {
+            patientStudy = nil
+            patientArticlesReady = true
+            return
+        }
+        let study = await data.patientRecruitingStudy(
+            filter: profile.patientListFilter(),
+            latitude: nil,
+            longitude: nil,
+            radiusMeters: 0
+        )
+        guard !Task.isCancelled, token == homeArticlesToken else { return }
+        patientStudy = study
+        patientArticlesReady = true
+    }
+
+    /// Recruiting Near You. A saved city is used immediately. Device location
+    /// gets about a second; if it never arrives, Home continues without it.
+    private func loadNearby() async {
+        let token = nearbyToken
+        nearbyLoading = true
+        nearbyEmptyMessage = nil
+        defer { nearbyLoading = false }
+        await data.waitUntilReady()
+        loadProfile()
+        guard !Task.isCancelled, token == nearbyToken else { return }
+
+        let saved = resolvedProfile?.nearbyAnchor
+        let coordinate: CLLocationCoordinate2D?
+        let countryHint: String?
+        if let saved {
+            coordinate = saved.coordinate
+            countryHint = saved.countryHint ?? location.countryName
+        } else {
+            await waitForLocationFix()
+            guard !Task.isCancelled, token == nearbyToken else { return }
+            coordinate = location.coordinate
+            countryHint = location.countryName
+        }
+        guard let coordinate else {
+            nearbySpotlight = nil
+            if location.canRequestAuthorization {
+                nearbyEmptyMessage = nil
+            } else if location.isAuthorized {
+                nearbyEmptyMessage = "Location isn’t available. Recruiting Near You will appear if a fix arrives."
+            } else {
+                nearbyEmptyMessage = "Recruiting near you uses your location. Allow it in Settings, or set a city."
+            }
+            return
+        }
+
+        if isPatientHome {
+            guard let profile = resolvedProfile, !profile.conditionsOfInterest.isEmpty else {
+                nearbySpotlight = nil
+                return
+            }
+            let filter = profile.patientListFilter()
+            let anywhere = LocationService.isAnywhereInCountry(nearbyRadiusMiles)
+            let found = await data.nearbyRecruitingForRadius(
+                miles: nearbyRadiusMiles,
+                latitude: coordinate.latitude,
+                longitude: coordinate.longitude,
+                filter: filter,
+                countryHint: countryHint,
+                limit: 1
+            )
+            guard !Task.isCancelled, token == nearbyToken else { return }
+            let nearby = found.trials.first
+            nearbySpotlight = nearby
+            if let nearby {
+                patientStudy = PatientStudyPick(
+                    trial: nearby.trial,
+                    siteCity: nearby.site.city,
+                    siteCountry: nearby.site.country,
+                    distanceMeters: nearby.distanceMeters,
+                    usedNearestSite: true
+                )
+                nearbyEmptyMessage = nil
+            } else {
+                nearbyEmptyMessage = anywhere
+                    ? "No recruiting study matched your profile."
+                    : "No recruiting study matched your profile within \(nearbyRadiusMiles) miles."
+            }
+            return
+        }
+        let found = await data.nearbyRecruitingForRadius(
+            miles: nearbyRadiusMiles,
+            latitude: coordinate.latitude,
+            longitude: coordinate.longitude,
+            filter: TrialFilter(),
+            countryHint: countryHint,
+            limit: 40
+        )
+        guard !Task.isCancelled, token == nearbyToken else { return }
+        var reserved = Set<String>()
+        if let onThisDay { reserved.insert(onThisDay.nctId) }
+        if let interestingTrial { reserved.insert(interestingTrial.nctId) }
+        if let featured { reserved.insert(featured.trial.nctId) }
+        let ranked = ai.rankNearby(found.trials, profile: resolvedProfile)
+        nearbySpotlight = ranked.first { !reserved.contains($0.trial.nctId) }
+    }
+
+    private func loadResearcherArticles() async {
+        let token = homeArticlesToken
         let p = resolvedProfile
         let anchor = p?.nearbyAnchor
         var log = FeaturedTrialLog(raw: featuredTrialLog)
-        let coordinate = location.isAuthorized ? location.coordinate : nil
-        let radiusMeters = Double(nearbyRadiusMiles) * NearbyDistance.metersPerMile
 
-        // Featured starts without pulse reserved — preferred-day fast path doesn’t
-        // need it; rare collisions re-pick below.
         var featuredContext = FeaturedTrialEngine.Context()
         featuredContext.profileConditions = p?.conditionsOfInterest.map(\.name) ?? []
         featuredContext.ageRange = p?.ageRange
@@ -307,17 +613,8 @@ struct HomeView: View {
         async let dayTask = data.pulseOnThisDay()
         async let interestingTask = data.pulseInterestingTrial()
         async let featuredTask = FeaturedTrialEngine.pick(data: data, context: featuredContextSnapshot)
-        async let nearbyHitsTask: [NearbyTrial] = {
-            guard let coordinate else { return [] }
-            return await data.nearbyRecruiting(
-                latitude: coordinate.latitude,
-                longitude: coordinate.longitude,
-                radiusMeters: radiusMeters,
-                filter: TrialFilter(),
-                countryHint: location.countryName,
-                limit: 40
-            )
-        }()
+        async let activityTask = data.pulseRecentActivity(withinDays: 30)
+        async let growthTask = data.pulseConditionGrowth(limit: 24)
 
         let caps = await capsTask
         let day = await dayTask
@@ -325,10 +622,20 @@ struct HomeView: View {
         if let day, interesting?.nctId == day.nctId {
             interesting = nil
         }
-        pulseTablesPresent = (caps.onThisDay, caps.interestingTrial)
+        guard !Task.isCancelled, token == homeArticlesToken else { return }
+        pulseOnThisDayPresent = caps.onThisDay
+        pulseInterestingPresent = caps.interestingTrial
+        momentumPresent = caps.conditionGrowth
         onThisDay = day
         interestingTrial = interesting
         articlesLoading = false
+
+        activity = await activityTask
+        let rawGrowth = await growthTask
+        momentum = Array(rawGrowth.filter { row in
+            guard let ratio = row.growthRatio, ratio.isFinite else { return false }
+            return ratio > 2
+        }.prefix(6))
 
         var reserved = Set<String>()
         if let day { reserved.insert(day.nctId) }
@@ -341,24 +648,261 @@ struct HomeView: View {
             retryContext.preferredNctId = nil
             pick = await FeaturedTrialEngine.pick(data: data, context: retryContext)
         }
+        guard !Task.isCancelled, token == homeArticlesToken else { return }
         if let pick {
             log.record(nctId: pick.trial.nctId)
             featuredTrialLog = log.raw
-            reserved.insert(pick.trial.nctId)
         }
         featured = pick
+        researcherArticlesReady = true
+    }
 
-        let hits = await nearbyHitsTask
-        let ranked = ai.rankNearby(hits, profile: p)
-        nearbySpotlight = ranked.first { !reserved.contains($0.trial.nctId) }
+    private func patientCountKey(_ profile: UserProfile) -> String {
+        [
+            profile.conditionsOfInterest.map(\.name).sorted().joined(separator: "\u{1e}"),
+            profile.gender ?? "",
+            profile.ageRange ?? "",
+            String(profile.ageYears ?? -1),
+            profile.studyTypeInterest ?? "",
+            profile.wantsHealthyVolunteerStudies == true ? "healthy" : "",
+            profile.country ?? ""
+        ].joined(separator: "|")
+    }
+}
+
+// MARK: - Patient study
+
+private struct PatientStudySection: View {
+    let pick: PatientStudyPick?
+
+    @Environment(\.homeLandscapeLayout) private var landscapeLayout
+
+    /// Same photo treatment as Researcher Featured, at the On This Day height.
+    private var bandHeight: CGFloat {
+        landscapeLayout ? HomeLayout.landscapeCardMediaHeight : HomeLayout.portraitPulseMediaHeight
+    }
+
+    var body: some View {
+        if let pick {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Featured Study")
+                    .font(.title2.bold())
+                NavigationLink(value: pick.trial.nctId) {
+                    card(pick)
+                }
+                .buttonStyle(.plain)
+                .trialWatchlistContextMenu(nctId: pick.trial.nctId)
+                .accessibilityLabel(accessibilitySummary(pick))
+            }
+            .frame(maxWidth: .infinity, maxHeight: landscapeLayout ? .infinity : nil, alignment: .topLeading)
+        }
+    }
+
+    private func card(_ pick: PatientStudyPick) -> some View {
+        let condition = pick.trial.primaryCondition
+        let assetName = DomainHeroImage.assetName(forCondition: condition)
+        return VStack(alignment: .leading, spacing: 0) {
+            photoBand(assetName: assetName, overlay: overlayLine(for: pick))
+                .frame(maxWidth: .infinity)
+                .frame(height: bandHeight)
+                .clipped()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(pick.trial.briefTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(3)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+
+                StatusBadge(status: pick.trial.statusDisplay)
+
+                Text(caption(for: pick))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(.secondarySystemGroupedBackground))
+        }
+        .frame(maxWidth: .infinity, maxHeight: landscapeLayout ? .infinity : nil, alignment: .top)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    private func photoBand(assetName: String, overlay: String) -> some View {
+        ZStack(alignment: .bottomLeading) {
+            Image(assetName)
+                .resizable()
+                .scaledToFill()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+
+            LinearGradient(
+                colors: [
+                    .black.opacity(0.55),
+                    .black.opacity(0.15),
+                    .clear
+                ],
+                startPoint: .bottom,
+                endPoint: .top
+            )
+            .allowsHitTesting(false)
+
+            Text(overlay)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
+                .lineLimit(1)
+                .padding(12)
+        }
+    }
+
+    /// The study's condition picks the same domain photo Researcher Featured uses.
+    private func overlayLine(for pick: PatientStudyPick) -> String {
+        if pick.usedNearestSite, let distance = pick.distanceMeters {
+            return "Nearest site · \(NearbyDistance.formatMiles(distance))"
+        }
+        if pick.usedNearestSite {
+            return "Nearest site"
+        }
+        return "Recently updated"
+    }
+
+    private func caption(for pick: PatientStudyPick) -> String {
+        if pick.usedNearestSite {
+            let place = [pick.siteCity, pick.siteCountry].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
+            let distance = pick.distanceMeters.map { NearbyDistance.formatMiles($0) }
+            if !place.isEmpty, let distance {
+                return "Recruiting. Nearest site is \(place), \(distance)."
+            }
+            if !place.isEmpty {
+                return "Recruiting. Nearest site is \(place)."
+            }
+        }
+        return "Recruiting. The most recently updated match in this copy."
+    }
+
+    private func accessibilitySummary(_ pick: PatientStudyPick) -> String {
+        [pick.trial.briefTitle, pick.trial.statusDisplay, caption(for: pick)]
+            .joined(separator: ", ")
+    }
+}
+
+// MARK: - Trials for me
+
+private struct TrialsForMeSection: View {
+    let profile: UserProfile?
+    var counts: [StatusCount] = []
+    var loaded: Bool = true
+
+    @Environment(TrialDataService.self) private var data
+
+    private var conditions: [String] {
+        profile?.conditionsOfInterest.map(\.name) ?? []
+    }
+
+    private var ready: Bool { !conditions.isEmpty }
+
+    private var total: Int { counts.reduce(0) { $0 + $1.count } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Your studies")
+                    .font(.title2.bold())
+                Spacer(minLength: 8)
+                if ready {
+                    NavigationLink(value: request()) {
+                        Text("See all")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                }
+            }
+
+            if !ready {
+                Text("Add conditions of interest to see a summary here. Eligibility criteria are not compared.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Edit profile") {
+                    AppRouter.shared.openProfileSetup()
+                }
+                .font(.subheadline.weight(.semibold))
+                .buttonStyle(.plain)
+            } else if !loaded {
+                ProgressView()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if total == 0 {
+                Text("No active studies matched your saved profile.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                FlowLayout(spacing: 8) {
+                    summaryPill(title: "Active", count: total, request: request())
+                    ForEach(counts) { row in
+                        summaryPill(
+                            title: data.displayName(for: .status, value: row.status),
+                            count: row.count,
+                            request: request(status: row.status)
+                        )
+                    }
+                }
+                Text(profileFootnote)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func summaryPill(title: String, count: Int, request: TrialListRequest) -> some View {
+        NavigationLink(value: request) {
+            HStack(spacing: 6) {
+                Text(count.formatted())
+                    .font(.subheadline.weight(.bold).monospacedDigit())
+                    .contentTransition(.numericText())
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .glassEffect(.regular, in: .capsule)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func request(status: String? = nil) -> TrialListRequest {
+        var filter = profile?.patientListFilter() ?? TrialFilter()
+        filter.status = status
+        let title = status.map { data.displayName(for: .status, value: $0) } ?? "Your studies"
+        return TrialListRequest(title: title, filter: filter)
+    }
+
+    private var profileFootnote: String {
+        let sex = profile?.gender?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased() ?? ""
+        let sexes = (sex == "MALE" || sex == "FEMALE")
+            ? " Studies listed as all sexes are included."
+            : ""
+        return "Based on your private profile.\(sexes) Eligibility criteria were not compared."
     }
 }
 
 // MARK: - Dashboard cards
 
 struct DashboardCardsSection: View {
+    var activity: PulseRecentActivity?
     @Environment(TrialDataService.self) private var data
-    @State private var activity: PulseRecentActivity?
 
     private let cardSpacing: CGFloat = 10
     private let scrollCardWidth: CGFloat = 118
@@ -380,12 +924,9 @@ struct DashboardCardsSection: View {
                 .scrollTargetBehavior(.viewAligned)
             }
 
-            Text("Last 30 days")
+            Text("30 days to the data snapshot")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-        }
-        .task {
-            activity = await data.pulseRecentActivity(withinDays: 30)
         }
     }
 
@@ -597,7 +1138,9 @@ struct DataStatusSheet: View {
                         LabeledContent("Generator", value: generator)
                     }
                     if let snapshot = data.stats?.sourceSnapshotDate {
-                        LabeledContent("Data snapshot", value: snapshot.formatted(date: .abbreviated, time: .omitted))
+                        LabeledContent("Data snapshot", value: snapshot.formatted(
+                            Date.FormatStyle(date: .abbreviated, time: .omitted, timeZone: .gmt)
+                        ))
                     }
                     if let created = data.stats?.createdAt {
                         LabeledContent("Built", value: created.formatted(date: .abbreviated, time: .omitted))

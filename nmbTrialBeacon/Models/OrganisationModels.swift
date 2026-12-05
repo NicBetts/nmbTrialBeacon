@@ -51,24 +51,49 @@ nonisolated enum OrganisationCategory: String, CaseIterable, Identifiable, Senda
     }
 }
 
-/// Stable identity for navigation / recently viewed across schema versions.
+/// Identity for navigation, favourites, and recently viewed.
+///
+/// `organisation_id` and `collaborator_id` are rowids. They change whenever the
+/// bundled database is rebuilt, so anything persisted uses `named` (canonical
+/// name + class) or `leadSponsor` (the sponsor string). `unresolved` is a
+/// favourite we could not safely reattach after a rebuild.
 nonisolated enum OrganisationRef: Hashable, Sendable {
-    /// Schema v10+ unified row.
+    /// Schema v10+ unified row. Valid for this database file only.
     case organisation(Int64)
-    /// Schema v9 lead sponsor (`trial.lead_sponsor_name`).
+    /// Survives a database rebuild. Unique with `organisation_class`.
+    case named(canonicalName: String, organisationClass: String)
+    /// Schema v9 lead sponsor (`trial.lead_sponsor_name`). Already stable.
     case leadSponsor(String)
-    /// Schema v9 collaborator (`lookup_collaborator.collaborator_id`).
+    /// Schema v9 collaborator (`lookup_collaborator.collaborator_id`). Not stable.
     case collaborator(Int64)
+    /// Saved display name that matched nothing, or more than one organisation.
+    case unresolved(String)
+
+    var isUnresolved: Bool {
+        if case .unresolved = self { return true }
+        return false
+    }
 
     var identityKey: String {
         switch self {
         case .organisation(let id): return "org:\(id)"
+        case .named(let name, let klass):
+            return "orgn:" + Self.pack(name, klass)
         case .leadSponsor(let name): return "lead:\(name)"
         case .collaborator(let id): return "collab:\(id)"
+        case .unresolved(let name):
+            return "orgu:" + Self.pack(name)
         }
     }
 
     static func parse(identityKey: String) -> OrganisationRef? {
+        // `orgn:` / `orgu:` must be tested before `org:` — the short prefix matches both.
+        if identityKey.hasPrefix("orgn:"), let parts = unpack(String(identityKey.dropFirst(5))), parts.count == 2 {
+            return .named(canonicalName: parts[0], organisationClass: parts[1])
+        }
+        if identityKey.hasPrefix("orgu:"), let parts = unpack(String(identityKey.dropFirst(5))), let name = parts.first {
+            return .unresolved(name)
+        }
         if identityKey.hasPrefix("org:"), let id = Int64(identityKey.dropFirst(4)) {
             return .organisation(id)
         }
@@ -80,6 +105,30 @@ nonisolated enum OrganisationRef: Hashable, Sendable {
         }
         return nil
     }
+
+    /// Unit-separator payload, base64 so names can contain any character.
+    static func pack(_ parts: String...) -> String {
+        Data(parts.joined(separator: "\u{1e}").utf8).base64EncodedString()
+    }
+
+    static func unpack(_ packed: String) -> [String]? {
+        guard let data = Data(base64Encoded: packed),
+              let raw = String(data: data, encoding: .utf8) else { return nil }
+        return raw.components(separatedBy: "\u{1e}")
+    }
+}
+
+/// Natural key for an organisation. Safe to store across database rebuilds.
+nonisolated struct OrganisationStableIdentity: Sendable, Hashable {
+    let canonicalName: String
+    let organisationClass: String
+    let displayName: String
+
+    var ref: OrganisationRef {
+        .named(canonicalName: canonicalName, organisationClass: organisationClass)
+    }
+
+    var persistentKey: String { ref.identityKey }
 }
 
 nonisolated struct OrganisationSummary: Identifiable, Sendable, Hashable {
@@ -94,6 +143,19 @@ nonisolated struct OrganisationSummary: Identifiable, Sendable, Hashable {
     let logoAssetName: String?
     /// Lead-only / collaborator-only / both (when known).
     var roleHint: RoleHint = .unknown
+    /// `organisation.canonical_name` when the row was loaded from a detail query.
+    var canonicalName: String? = nil
+
+    /// Key to store in SwiftData. Prefers the natural key over the rowid.
+    var favouriteKey: String {
+        if let canonicalName {
+            return OrganisationRef.named(
+                canonicalName: canonicalName,
+                organisationClass: organisationClass
+            ).identityKey
+        }
+        return ref.identityKey
+    }
 
     enum RoleHint: String, Sendable, Hashable {
         case unknown, leadSponsor, collaborator, both

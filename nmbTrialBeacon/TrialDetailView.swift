@@ -19,6 +19,9 @@ struct TrialDetailView: View {
     @Environment(\.modelContext) private var modelContext
 
     @State private var detail: TrialDetail?
+    @State private var heldDescription: String?
+    @State private var heldDescriptionLoading = false
+    @State private var heldDescriptionError: String?
     @State private var isLoading = true
     @State private var watchlistItem: WatchlistItem?
     @State private var showingNotes = false
@@ -26,6 +29,10 @@ struct TrialDetailView: View {
     @State private var fdaIngredients: [TrialFDAIngredient] = []
     @State private var fdaSheet: FDASheetRoute?
     @State private var visibleSections: Set<TrialSection> = []
+    @AppStorage(HomeFocus.storageKey) private var homeFocusRaw = HomeFocus.research.rawValue
+    @State private var live = StudyLiveCheck.shared
+    @State private var selectedLocationIndex = 0
+    @Query private var profiles: [UserProfile]
     /// Jump rail stays out of the way until the user scrolls, then fades back
     /// out a moment after they stop.
     @State private var railRevealed = false
@@ -44,6 +51,8 @@ struct TrialDetailView: View {
         self.nctId = nctId
         self.preloadedSummary = preloadedSummary
     }
+
+    private var leadsWithPatientActions: Bool { homeFocusRaw == HomeFocus.forMe.rawValue }
 
     private var isWatched: Bool { watchlistItem != nil }
     private var hasNotes: Bool { !(watchlistItem?.notes ?? "").isEmpty }
@@ -65,9 +74,65 @@ struct TrialDetailView: View {
         }
         if !detail.locations.isEmpty { sections.append(.locations) }
         if !(detail.briefSummary ?? "").isEmpty { sections.append(.summary) }
-        if !(detail.detailedDescription ?? "").isEmpty { sections.append(.description) }
+        if showsDetailedDescription { sections.append(.description) }
         sections.append(.links)
         return sections
+    }
+
+    private var storedDescription: String? {
+        let text = detail?.detailedDescription?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return text.isEmpty ? nil : text
+    }
+
+    private var showsDetailedDescription: Bool {
+        if storedDescription != nil { return true }
+        if let heldDescription, !heldDescription.isEmpty { return true }
+        return detail?.detailedDescriptionHeldBack == true
+    }
+
+    @ViewBuilder
+    private var detailedDescriptionCard: some View {
+        if let text = storedDescription ?? heldDescription, !text.isEmpty {
+            TextSectionCard(title: "Detailed Description", icon: "text.alignleft", text: text)
+        } else {
+            SectionCard(title: "Detailed Description", icon: "text.alignleft") {
+                Text("The full description isn’t in this copy. Load it from ClinicalTrials.gov.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button {
+                    Task { await loadHeldDescription() }
+                } label: {
+                    if heldDescriptionLoading {
+                        ProgressView()
+                            .frame(maxWidth: .infinity)
+                    } else {
+                        Text("Load description")
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+                .buttonStyle(.bordered)
+                .disabled(heldDescriptionLoading)
+                if let heldDescriptionError {
+                    Text(heldDescriptionError)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private func loadHeldDescription() async {
+        guard !heldDescriptionLoading else { return }
+        heldDescriptionLoading = true
+        heldDescriptionError = nil
+        defer { heldDescriptionLoading = false }
+        do {
+            heldDescription = try await data.fetchHeldDescription(nctId: nctId)
+        } catch {
+            heldDescriptionError = error.localizedDescription
+        }
     }
 
     private var activeSection: TrialSection? {
@@ -113,6 +178,11 @@ struct TrialDetailView: View {
                 if let detail {
                     TrialHeaderCard(detail: detail)
                         .trialSection(.overview, visible: $visibleSections)
+                    if leadsWithPatientActions {
+                        patientActionCards(detail)
+                        ProfileComparisonCard(detail: detail, profile: profiles.first)
+                            .trialSection(.profile, visible: $visibleSections)
+                    }
                     if TrialAIService.shared.showsPlainLanguage {
                         PlainLanguageCard(detail: detail)
                             .trialSection(.explain, visible: $visibleSections)
@@ -155,15 +225,39 @@ struct TrialDetailView: View {
                         .trialSection(.sponsors, visible: $visibleSections)
                     }
                     if !detail.locations.isEmpty {
-                        LocationsCard(locations: detail.locations)
-                            .trialSection(.locations, visible: $visibleSections)
+                        if !leadsWithPatientActions {
+                            patientActionCards(detail)
+                        }
+                        LocationsCard(
+                            locations: detail.locations,
+                            centralContacts: detail.centralContacts,
+                            selectedIndex: $selectedLocationIndex,
+                            live: live.snapshot(for: detail.nctId),
+                            nctId: detail.nctId,
+                            studyTitle: detail.summary.briefTitle
+                        )
+                        .trialSection(.locations, visible: $visibleSections)
+                    } else if !leadsWithPatientActions {
+                        patientActionCards(detail)
+                    }
+                    if detail.locations.isEmpty, standaloneContactVisible(detail) {
+                        SectionCard(title: "Contact study team", icon: "person.crop.circle") {
+                            SiteContactBlock(
+                                site: nil,
+                                central: detail.centralContacts,
+                                live: live.snapshot(for: detail.nctId),
+                                nctId: detail.nctId,
+                                studyTitle: detail.summary.briefTitle,
+                                showsHeading: false
+                            )
+                        }
                     }
                     if let summary = detail.briefSummary, !summary.isEmpty {
                         TextSectionCard(title: "Brief Summary", icon: "doc.text", text: summary)
                             .trialSection(.summary, visible: $visibleSections)
                     }
-                    if let desc = detail.detailedDescription, !desc.isEmpty {
-                        TextSectionCard(title: "Detailed Description", icon: "text.alignleft", text: desc)
+                    if showsDetailedDescription {
+                        detailedDescriptionCard
                             .trialSection(.description, visible: $visibleSections)
                     }
                     ExternalLinksCard(nctId: detail.nctId, officialTitle: detail.officialTitle)
@@ -181,7 +275,7 @@ struct TrialDetailView: View {
             .padding(.leading, 16)
             .padding(.top, 16)
             // Leave a modest gutter — slight overlap with the rail is fine.
-            .padding(.trailing, 32)
+            .padding(.trailing, 36)
             .padding(.bottom, 24)
         }
         .background(Color(.systemGroupedBackground))
@@ -257,9 +351,17 @@ struct TrialDetailView: View {
             isLoading = true
             publications = []
             fdaIngredients = []
+            heldDescription = data.cachedHeldDescription(nctId: nctId)
+            heldDescriptionError = nil
+            heldDescriptionLoading = false
             let loaded = await data.detail(nctId: nctId)
             detail = loaded
             isLoading = false
+            if let loaded {
+                selectedLocationIndex = loaded.locations.firstIndex {
+                    ($0.status ?? "").uppercased() == "RECRUITING"
+                } ?? 0
+            }
             guard let loaded else { return }
             await loadV13Enrichment(trialId: loaded.summary.trialId)
         }
@@ -291,7 +393,51 @@ struct TrialDetailView: View {
     }
 
     private var shareText: String {
-        "\(shareTitle)\nNCT ID: \(nctId)\nhttps://clinicaltrials.gov/study/\(nctId)"
+        var lines: [String] = []
+        if let detail {
+            lines.append(SuitabilityCompare.shareSentence(profile: profiles.first, detail: detail))
+            lines.append("")
+        }
+        lines.append(contentsOf: [shareTitle, "NCT ID: \(nctId)"])
+        if let phase = detail?.summary.phaseDisplay, !phase.isEmpty {
+            lines.append("Phase: \(phase)")
+        }
+        if let status = detail?.summary.statusDisplay, !status.isEmpty {
+            lines.append("Status in this copy of TrialBeacon: \(status)")
+        }
+        if let site = selectedLocation {
+            let place = [site.facilityName, site.city, site.country]
+                .compactMap { $0 }
+                .filter { !$0.isEmpty }
+                .joined(separator: ", ")
+            if !place.isEmpty { lines.append("Selected site: \(place)") }
+        }
+        if let snapshot = data.stats?.sourceSnapshotDate {
+            lines.append("Bundled database: \(snapshot.formatted(date: .abbreviated, time: .omitted))")
+        }
+        lines.append("https://clinicaltrials.gov/study/\(nctId)")
+        return lines.joined(separator: "\n")
+    }
+
+    private func standaloneContactVisible(_ detail: TrialDetail) -> Bool {
+        if !detail.centralContacts.isEmpty { return true }
+        return live.snapshot(for: detail.nctId) != nil
+    }
+
+    private var selectedLocation: TrialLocationInfo? {
+        guard let locations = detail?.locations, !locations.isEmpty else { return nil }
+        return locations[min(selectedLocationIndex, locations.count - 1)]
+    }
+
+    @ViewBuilder
+    private func patientActionCards(_ detail: TrialDetail) -> some View {
+        RecruitmentStatusCard(
+            detail: detail,
+            snapshotDate: data.stats?.sourceSnapshotDate,
+            live: live
+        ) {
+            Task { await live.check(nctId: detail.nctId) }
+        }
     }
 
     // MARK: - Watchlist / notes
@@ -334,7 +480,7 @@ struct TrialDetailView: View {
 /// meant a long scroll and a lot of guessing. Each section is addressable, and
 /// the rail on the trailing edge jumps straight to it.
 enum TrialSection: Hashable, Identifiable, CaseIterable {
-    case overview, explain, study, eligibility, conditions, interventions
+    case overview, explain, study, profile, eligibility, conditions, interventions
     case outcomes, results, publications, sponsors, locations, summary, description, links
 
     var id: Self { self }
@@ -344,6 +490,7 @@ enum TrialSection: Hashable, Identifiable, CaseIterable {
         case .overview:      return "Top"
         case .explain:       return "Plain language"
         case .study:         return "Study information"
+        case .profile:       return "My profile"
         case .eligibility:   return "Eligibility"
         case .conditions:    return "Medical conditions"
         case .interventions: return "Interventions"
@@ -365,6 +512,7 @@ enum TrialSection: Hashable, Identifiable, CaseIterable {
         case .overview:      return "arrow.up.to.line"
         case .explain:       return "sparkles"
         case .study:         return "info.circle"
+        case .profile:       return "person.text.rectangle"
         case .eligibility:   return "checkmark.circle"
         case .conditions:    return "cross.case"
         case .interventions: return "pills"
@@ -408,6 +556,32 @@ private extension View {
     }
 }
 
+/// A hairline plate. Clear Liquid Glass still fills in over white study cards,
+/// so the rail was reading as a solid pill. This lets the page show through.
+private struct RailPlate: ViewModifier {
+    enum Kind {
+        case capsule
+        case rect(CGFloat)
+    }
+
+    let cornerRadius: Kind
+
+    func body(content: Content) -> some View {
+        content
+            .background { shape.fill(Color.primary.opacity(0.06)) }
+            .overlay { shape.stroke(Color.primary.opacity(0.2), lineWidth: 0.6) }
+    }
+
+    private var shape: AnyShape {
+        switch cornerRadius {
+        case .capsule:
+            AnyShape(Capsule())
+        case .rect(let radius):
+            AnyShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        }
+    }
+}
+
 private struct SectionJumpRail: View {
     let sections: [TrialSection]
     let active: TrialSection?
@@ -416,37 +590,35 @@ private struct SectionJumpRail: View {
     @State private var announced: TrialSection?
 
     var body: some View {
-        GlassEffectContainer(spacing: 6) {
-            HStack(spacing: 6) {
-                if let announced {
-                    Text(announced.title)
-                        .font(.caption2.weight(.medium))
-                        .lineLimit(1)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .glassEffect(.regular, in: .capsule)
-                        .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .trailing)))
-                }
-
-                VStack(spacing: 1) {
-                    ForEach(sections) { section in
-                        Button {
-                            onSelect(section)
-                            announce(section)
-                        } label: {
-                            Image(systemName: section.icon)
-                                .font(.system(size: 14, weight: .semibold))
-                                .frame(width: 36, height: 30)
-                                .contentShape(.rect)
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(section == active ? Color.accentColor : Color.secondary.opacity(0.9))
-                        .accessibilityLabel("Jump to \(section.title)")
-                    }
-                }
-                .padding(.vertical, 5)
-                .glassEffect(.regular, in: .rect(cornerRadius: 18, style: .continuous))
+        HStack(spacing: 6) {
+            if let announced {
+                Text(announced.title)
+                    .font(.caption2.weight(.medium))
+                    .lineLimit(1)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .modifier(RailPlate(cornerRadius: .capsule))
+                    .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .trailing)))
             }
+
+            VStack(spacing: 2) {
+                ForEach(sections) { section in
+                    Button {
+                        onSelect(section)
+                        announce(section)
+                    } label: {
+                        Image(systemName: section.icon)
+                            .font(.system(size: 16, weight: .semibold))
+                            .frame(width: 40, height: 34)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(section == active ? Color.accentColor : Color.primary)
+                    .accessibilityLabel("Jump to \(section.title)")
+                }
+            }
+            .padding(.vertical, 6)
+            .modifier(RailPlate(cornerRadius: .rect(18)))
         }
         .animation(.smooth(duration: 0.2), value: active)
         .animation(.smooth(duration: 0.2), value: announced)
@@ -727,7 +899,7 @@ private struct StudyInformationCard: View {
             DetailRow(label: "First posted", value: detail.firstPostedDateDisplay)
             DetailRow(label: "Last updated", value: detail.lastUpdateDisplay
                       ?? detail.summary.lastUpdateDisplay
-                      ?? detail.summary.lastUpdatePostDate.formattedWithUserPreference())
+                      ?? detail.summary.lastUpdatePostDate.formattedUTCDateWithUserPreference())
             DetailRow(label: "Lead sponsor", value: detail.leadSponsorName)
             if !countries.isEmpty {
                 DetailRow(
@@ -741,6 +913,44 @@ private struct StudyInformationCard: View {
             DetailRow(label: "Results available", value: detail.hasResults ? "Yes" : "No")
             DetailRow(label: "FDA regulated drug", value: detail.fdaRegulatedDrug ? "Yes" : "No")
             DetailRow(label: "Expanded access", value: detail.hasExpandedAccess ? "Yes" : "No")
+        }
+    }
+}
+
+private struct ProfileComparisonCard: View {
+    let detail: TrialDetail
+    let profile: UserProfile?
+
+    var body: some View {
+        SectionCard(title: "Compared with my profile", icon: "person.text.rectangle") {
+            Text("Saved fields compared with this study record. This does not decide whether you are eligible.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            ForEach(SuitabilityCompare.rows(profile: profile, detail: detail)) { row in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(row.title)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 150, alignment: .leading)
+                        Text(row.kind.rawValue)
+                            .font(.callout)
+                            .foregroundStyle(row.kind.tint)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                    Text(row.detail)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Button("Edit profile") {
+                AppRouter.shared.openProfileSetup()
+            }
+            .font(.callout.weight(.semibold))
+            .buttonStyle(.plain)
         }
     }
 }
@@ -1099,12 +1309,12 @@ private struct ResultsCard: View {
         SectionCard(title: "Results", icon: "chart.bar.doc.horizontal") {
             if let posted = results.resultsFirstPostDate {
                 DetailRow(label: "Results first posted",
-                          value: posted.formattedWithUserPreference())
+                          value: posted.formattedUTCDateWithUserPreference())
             }
             // Proxy only — study record update while results are posted (never “results updated”).
             if let recordUpdated = results.studyRecordLastUpdatePostDate {
                 DetailRow(label: "Study record last updated",
-                          value: recordUpdated.formattedWithUserPreference())
+                          value: recordUpdated.formattedUTCDateWithUserPreference())
             }
 
             if let reported = reportedOutcomesLine {
@@ -1348,13 +1558,16 @@ private struct OrganisationOrTrialListLink<Label: View>: View {
 
 private struct LocationsCard: View {
     let locations: [TrialLocationInfo]
+    var centralContacts: [StudyContact] = []
+    @Binding var selectedIndex: Int
+    var live: StudyLiveSnapshot?
+    var nctId: String
+    var studyTitle: String
 
     /// A multi-site trial can list thousands of facilities, and this card sits
     /// in a plain (non-lazy) ScrollView — so the card previews a handful and
     /// pushes the rest into a lazy List.
     private static let previewLimit = 8
-
-    @State private var selectedIndex = 0
 
     private var preview: [TrialLocationInfo] { Array(locations.prefix(Self.previewLimit)) }
     private var countries: Int { Set(locations.compactMap(\.country)).count }
@@ -1392,6 +1605,238 @@ private struct LocationsCard: View {
                 }
                 .padding(.top, 4)
             }
+
+            if let selected {
+                SiteContactBlock(
+                    site: selected,
+                    central: centralContacts,
+                    live: live,
+                    nctId: nctId,
+                    studyTitle: studyTitle
+                )
+            }
+        }
+    }
+}
+
+private struct SiteContactBlock: View {
+    let site: TrialLocationInfo?
+    var central: [StudyContact] = []
+    let live: StudyLiveSnapshot?
+    let nctId: String
+    let studyTitle: String
+    var showsHeading = true
+
+    private enum Source {
+        case liveSite, liveCentral, fileSite, fileCentral, none
+    }
+
+    private var resolved: (contacts: [StudyContact], source: Source) {
+        if let live {
+            let match = live.contacts(for: site)
+            if !match.contacts.isEmpty {
+                return (match.contacts, match.isCentral ? .liveCentral : .liveSite)
+            }
+            return ([], .none)
+        }
+        if let site, !site.contacts.isEmpty {
+            return (site.contacts.filter(\.hasReachableAddress), .fileSite)
+        }
+        let savedCentral = central.filter(\.hasReachableAddress)
+        if !savedCentral.isEmpty { return (savedCentral, .fileCentral) }
+        return ([], .none)
+    }
+
+    var body: some View {
+        let resolved = resolved
+        VStack(alignment: .leading, spacing: 8) {
+            if showsHeading {
+                Text("Contact study team")
+                    .font(.subheadline.weight(.semibold))
+            }
+            Text(caption(resolved.source, hasLive: live != nil))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if resolved.contacts.isEmpty {
+                studyLink
+            } else {
+                ForEach(Array(resolved.contacts.enumerated()), id: \.offset) { _, contact in
+                    contactButtons(contact)
+                }
+            }
+            if let live {
+                Text("Checked \(live.checkedAt.formatted(date: .abbreviated, time: .shortened)). Nothing from your profile was sent.")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.top, showsHeading ? 6 : 0)
+    }
+
+    private func caption(_ source: Source, hasLive: Bool) -> String {
+        switch source {
+        case .liveSite:
+            return "Contact for the selected site, from ClinicalTrials.gov."
+        case .liveCentral:
+            return "No contact on this site. Showing the study’s central contact from ClinicalTrials.gov."
+        case .fileSite:
+            return "Contact for the selected site, saved in this copy of TrialBeacon."
+        case .fileCentral:
+            return "No contact on this site. Showing the study’s central contact from this copy."
+        case .none:
+            return hasLive
+                ? "This record does not list an email or phone."
+                : "Phone and email are not in this copy. Check current status to load the published contacts, or open the study record."
+        }
+    }
+
+    @ViewBuilder
+    private func contactButtons(_ contact: StudyContact) -> some View {
+        if let name = contact.name, !name.isEmpty {
+            Text(name)
+                .font(.caption.weight(.semibold))
+        }
+        if let role = contact.roleDisplay {
+            Text(role)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        if let phone = contact.phoneDisplay {
+            Text(phone)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        if let email = contact.email, !email.isEmpty {
+            Text(email)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        HStack(spacing: 16) {
+            if let email = contact.email, let url = Self.mailURL(email: email, nctId: nctId, title: studyTitle, site: site) {
+                Link(destination: url) {
+                    Label("Email", systemImage: "envelope")
+                        .font(.subheadline.weight(.semibold))
+                }
+            }
+            if let phone = contact.phone, let url = Self.phoneURL(phone) {
+                Link(destination: url) {
+                    Label("Call", systemImage: "phone")
+                        .font(.subheadline.weight(.semibold))
+                }
+            }
+        }
+    }
+
+    private var studyLink: some View {
+        Link(destination: URL(string: "https://clinicaltrials.gov/study/\(nctId)")!) {
+            Label("View contact information on ClinicalTrials.gov", systemImage: "arrow.up.right")
+                .font(.caption.weight(.semibold))
+        }
+    }
+
+    private static func phoneURL(_ phone: String) -> URL? {
+        let allowed = phone.filter { $0.isNumber || $0 == "+" }
+        guard allowed.count >= 3 else { return nil }
+        return URL(string: "tel:\(allowed)")
+    }
+
+    private static func mailURL(email: String, nctId: String, title: String, site: TrialLocationInfo?) -> URL? {
+        let place = [site?.facilityName, site?.city, site?.country]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: ", ")
+        let siteLine = place.isEmpty ? "" : "\nSite: \(place)"
+        let body = """
+        I am writing to ask about this study.
+
+        \(title)
+        NCT \(nctId)\(siteLine)
+        """
+        var components = URLComponents()
+        components.scheme = "mailto"
+        components.path = email
+        components.queryItems = [
+            URLQueryItem(name: "subject", value: "Enquiry about \(nctId)"),
+            URLQueryItem(name: "body", value: body)
+        ]
+        return components.url
+    }
+}
+
+private struct RecruitmentStatusCard: View {
+    let detail: TrialDetail
+    let snapshotDate: Date?
+    let live: StudyLiveCheck
+    let onCheck: () -> Void
+
+    private var snapshot: StudyLiveSnapshot? { live.snapshot(for: detail.nctId) }
+
+    var body: some View {
+        SectionCard(title: "Recruitment status", icon: "waveform.path.ecg") {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Saved in this app")
+                    .font(.subheadline)
+                Spacer(minLength: 8)
+                StatusBadge(status: detail.summary.statusDisplay)
+            }
+            if let snapshotDate {
+                Text("Bundled database: \(snapshotDate.formatted(date: .abbreviated, time: .omitted))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let snapshot {
+                liveResult(snapshot)
+            }
+            if let message = live.error(for: detail.nctId) {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Button(action: onCheck) {
+                HStack(spacing: 6) {
+                    if live.isLoading(detail.nctId) {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    Text(snapshot == nil ? "Check current status" : "Check again")
+                }
+                .font(.subheadline.weight(.semibold))
+            }
+            .buttonStyle(.plain)
+            .disabled(live.isLoading(detail.nctId))
+            Text("Checks this study only. Sends the NCT number to ClinicalTrials.gov and nothing from your profile.")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
+    private func liveResult(_ snapshot: StudyLiveSnapshot) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text("ClinicalTrials.gov now")
+                .font(.subheadline)
+            Spacer(minLength: 8)
+            StatusBadge(status: snapshot.statusDisplay)
+        }
+        if snapshot.overallStatus != detail.summary.overallStatus {
+            Text("Recruitment status changed. Saved database: \(detail.summary.statusDisplay). ClinicalTrials.gov now: \(snapshot.statusDisplay).")
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            Text("The overall status matches this snapshot.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        if let updated = snapshot.lastUpdateDisplay {
+            Text("Record updated on ClinicalTrials.gov: \(updated).")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 }

@@ -166,20 +166,36 @@ enum SiteBrowserMode: String, CaseIterable, Identifiable, Sendable, Hashable {
     }
 }
 
-/// Stable identity for navigation / recently viewed across schema versions.
+/// Identity for navigation, favourites, and recently viewed.
+///
+/// `site_id` is a rowid and changes when the bundled database is rebuilt.
+/// Persisted rows use `named` (canonical name + city + country) or `raw`.
 nonisolated enum SiteRef: Hashable, Sendable {
-    /// Schema v10+ unified row.
+    /// Schema v10+ unified row. Valid for this database file only.
     case site(Int64)
+    /// Survives a database rebuild. Matches `UNIQUE (canonical_name, city, country)`.
+    case named(canonicalName: String, city: String, country: String)
     /// Schema v9 soft identity (`facility|city|country`).
     case raw(facility: String, city: String?, country: String?)
+    /// Saved display name that matched nothing, or more than one site.
+    case unresolved(String)
+
+    var isUnresolved: Bool {
+        if case .unresolved = self { return true }
+        return false
+    }
 
     var identityKey: String {
         switch self {
         case .site(let id):
             return "site:\(id)"
+        case .named(let name, let city, let country):
+            return "siten:" + OrganisationRef.pack(name, city, country)
         case .raw(let facility, let city, let country):
             // Keep original facility spelling for display; lookups use SiteSoftKey.make.
             return "raw:\(facility)|\(city ?? "")|\(country ?? "")"
+        case .unresolved(let name):
+            return "siteu:" + OrganisationRef.pack(name)
         }
     }
 
@@ -188,12 +204,27 @@ nonisolated enum SiteRef: Hashable, Sendable {
         switch self {
         case .site(let id):
             return "site:\(id)"
+        case .named(let name, let city, let country):
+            return SiteSoftKey.make(facility: name, city: city, country: country)
         case .raw(let facility, let city, let country):
             return SiteSoftKey.make(facility: facility, city: city, country: country)
+        case .unresolved(let name):
+            return "siteu:\(name)"
         }
     }
 
     static func parse(identityKey: String) -> SiteRef? {
+        // `siten:` / `siteu:` must be tested before `site:`.
+        if identityKey.hasPrefix("siten:"),
+           let parts = OrganisationRef.unpack(String(identityKey.dropFirst(6))),
+           parts.count == 3 {
+            return .named(canonicalName: parts[0], city: parts[1], country: parts[2])
+        }
+        if identityKey.hasPrefix("siteu:"),
+           let parts = OrganisationRef.unpack(String(identityKey.dropFirst(6))),
+           let name = parts.first {
+            return .unresolved(name)
+        }
         if identityKey.hasPrefix("site:"), let id = Int64(identityKey.dropFirst(5)) {
             return .site(id)
         }
@@ -209,6 +240,20 @@ nonisolated enum SiteRef: Hashable, Sendable {
         }
         return nil
     }
+}
+
+/// Natural key for a site. Safe to store across database rebuilds.
+nonisolated struct SiteStableIdentity: Sendable, Hashable {
+    let canonicalName: String
+    let displayName: String
+    let city: String
+    let country: String
+
+    var ref: SiteRef {
+        .named(canonicalName: canonicalName, city: city, country: country)
+    }
+
+    var persistentKey: String { ref.identityKey }
 }
 
 nonisolated enum SiteSoftKey {
@@ -248,6 +293,20 @@ nonisolated struct SiteSummary: Identifiable, Sendable, Hashable {
     /// `totalRelatedTrialCount` equals `recruitingTrialCount` and must not be
     /// shown as a separate “all studies” total.
     var includesNonRecruitingStudies: Bool = true
+    /// `site.canonical_name` when the row was loaded from a detail query.
+    var canonicalName: String? = nil
+
+    /// Key to store in SwiftData. Prefers the natural key over the rowid.
+    var favouriteKey: String {
+        if let canonicalName {
+            return SiteRef.named(
+                canonicalName: canonicalName,
+                city: city ?? "",
+                country: country ?? ""
+            ).identityKey
+        }
+        return ref.identityKey
+    }
 
     var id: String { ref.identityKey }
 

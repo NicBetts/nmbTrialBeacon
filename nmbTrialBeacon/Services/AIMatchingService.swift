@@ -47,8 +47,7 @@ final class AIMatchingService {
             recommendationsCacheValid = true
             return
         }
-        await recompute(conditions: profile.conditionsOfInterest.map { $0.name },
-                        country: profile.country)
+        await recompute(profile: profile)
     }
 
     // MARK: - Nearby ranking
@@ -76,7 +75,8 @@ final class AIMatchingService {
 
     // MARK: - Core
 
-    private func recompute(conditions: [String], country: String?) async {
+    private func recompute(profile: UserProfile) async {
+        let conditions = profile.conditionsOfInterest.map(\.name)
         guard let store, !conditions.isEmpty else {
             cachedRecommendations = []
             recommendationsCacheValid = true
@@ -85,12 +85,12 @@ final class AIMatchingService {
         isGeneratingRecommendations = true
         defer { isGeneratingRecommendations = false }
 
-        var filter = TrialFilter()
-        filter.conditions = Set(conditions)
+        var filter = profile.patientListFilter()
+        filter.activeOnly = false
         let candidates = await store.page(filter: filter, sort: .lastUpdatedDesc, after: nil, limit: candidateLimit)
 
         let userConditions = Set(conditions.map { $0.lowercased() })
-        let scored = candidates.map { score($0, userConditions: userConditions, country: country) }
+        let scored = candidates.map { score($0, userConditions: userConditions, country: profile.country) }
             .sorted { $0.matchScore > $1.matchScore }
 
         cachedRecommendations = Array(scored.prefix(resultLimit))

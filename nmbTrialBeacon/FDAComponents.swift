@@ -129,7 +129,7 @@ struct FDAIngredientSheet: View {
                         if let date = ingredient.firstKnownApprovalDate {
                             FDASheetRow(
                                 label: "First known approval",
-                                value: date.formattedWithUserPreference(),
+                                value: date.formattedUTCDateWithUserPreference(),
                                 footnote: FDACopy.firstKnownApprovalFootnote(
                                     scope: ingredient.approvalDateScope))
                         } else {
@@ -158,7 +158,7 @@ struct FDAIngredientSheet: View {
                                             .foregroundStyle(.secondary)
                                     }
                                     if let date = app.approvalDate {
-                                        Text("Approved \(date.formattedWithUserPreference())")
+                                        Text("Approved \(date.formattedUTCDateWithUserPreference())")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                     }
@@ -331,7 +331,7 @@ private struct FDASheetRow: View {
 
 private enum FDACopy {
     static func firstKnownApproval(date: Date) -> String {
-        "First known Drugs@FDA approval associated with this ingredient: \(date.formattedWithUserPreference())"
+        "First known Drugs@FDA approval associated with this ingredient: \(date.formattedUTCDateWithUserPreference())"
     }
 
     static func firstKnownApprovalFootnote(scope: String) -> String {

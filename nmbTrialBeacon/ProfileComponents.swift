@@ -17,13 +17,30 @@ struct DemographicsSection: View {
     let ageRanges: [LookupValue]
     let genders: [LookupValue]
     let countries: [LookupValue]
+    let studyTypes: [LookupValue]
 
     var body: some View {
-        Picker("Age Range", selection: Binding(
-            get: { profile.ageRange },
-            set: { profile.ageRange = $0; try? profile.modelContext?.save() })) {
-            Text("Not specified").tag(nil as String?)
-            ForEach(ageRanges) { Text($0.display).tag($0.value as String?) }
+        AgeNumberField(years: Binding(
+            get: { profile.ageYears },
+            set: { years in
+                profile.ageYears = years
+                if let years, (0...130).contains(years) {
+                    profile.ageRange = UserProfile.ageBand(for: years)
+                }
+                try? profile.modelContext?.save()
+            }
+        ))
+        if let years = profile.ageYears, let band = profile.ageBandLabel {
+            Text("Age \(years) is counted as \(band). Patient lists use the study's minimum and maximum age.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        } else {
+            Picker("Age group", selection: Binding(
+                get: { profile.ageRange },
+                set: { profile.ageRange = $0; try? profile.modelContext?.save() })) {
+                Text("Not specified").tag(nil as String?)
+                ForEach(ageRanges) { Text($0.display).tag($0.value as String?) }
+            }
         }
 
         Picker("Sex", selection: Binding(
@@ -40,6 +57,21 @@ struct DemographicsSection: View {
         } label: {
             LabeledContent("Country", value: profile.country ?? "Not specified")
         }
+
+        Picker("Study type", selection: Binding(
+            get: { profile.studyTypeInterest },
+            set: { profile.studyTypeInterest = $0; try? profile.modelContext?.save() })) {
+            Text("Any").tag(nil as String?)
+            ForEach(studyTypes) { Text($0.display).tag($0.value as String?) }
+        }
+
+        Toggle("Accepts healthy volunteers", isOn: Binding(
+            get: { profile.wantsHealthyVolunteerStudies == true },
+            set: {
+                profile.wantsHealthyVolunteerStudies = $0 ? true : nil
+                try? profile.modelContext?.save()
+            }
+        ))
     }
 }
 

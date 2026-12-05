@@ -3,7 +3,8 @@
 //  nmbTrialBeacon
 //
 //  Discover Interventions (schema v14) — 2-column type-symbol cards.
-//  Opening a row launches Interventions-scoped FTS (no trial_intervention table).
+//  Opening a row launches Interventions-scoped FTS (no trial_intervention table);
+//  Drugs@FDA rows open their `trial_drug`-linked trials.
 //
 
 import SwiftUI
@@ -47,13 +48,7 @@ struct InterventionBrowserView: View {
 
                     LazyVGrid(columns: columns, spacing: 12) {
                         ForEach(results) { row in
-                            NavigationLink(value: DiscoverRoute.trialSearchLaunch(
-                                SavedSearches.Launch(
-                                    query: row.value,
-                                    scope: .interventions,
-                                    sort: .relevance
-                                )
-                            )) {
+                            NavigationLink(value: DiscoverRoute.trialSearchLaunch(launch(for: row))) {
                                 DiscoverEntityCard(
                                     title: row.value,
                                     count: row.trialCount,
@@ -166,6 +161,17 @@ struct InterventionBrowserView: View {
         } else {
             ContentUnavailableView.search(text: query.isEmpty ? "interventions" : query)
         }
+    }
+
+    /// Drugs@FDA rows count `trial_drug` links, so they open exactly those trials;
+    /// other rows open the Interventions search their count comes from.
+    private func launch(for row: InterventionLookupValue) -> SavedSearches.Launch {
+        if fdaCatalogOnly {
+            var filter = TrialFilter()
+            filter.fdaIngredient = row.value
+            return SavedSearches.Launch(filter: filter, sort: .lastUpdatedDesc)
+        }
+        return SavedSearches.Launch(query: row.value, scope: .interventions, sort: .relevance)
     }
 
     private func reload() async {

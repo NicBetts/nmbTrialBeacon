@@ -614,8 +614,19 @@ struct SiteDetailView: View {
         switch detail.summary.ref {
         case .site(let id):
             f.siteId = String(id)
+            if let canonical = detail.summary.canonicalName {
+                f.siteCanonicalName = canonical
+                f.siteCity = detail.summary.city ?? ""
+                f.siteCountry = detail.summary.country ?? ""
+            }
+        case .named(let name, let city, let country):
+            f.siteCanonicalName = name
+            f.siteCity = city
+            f.siteCountry = country
         case .raw:
             f.siteKey = detail.summary.ref.softKey
+        case .unresolved:
+            break
         }
         f.status = status
         f.phase = phase
@@ -633,7 +644,8 @@ struct SiteDetailView: View {
         // Summary first so the page leaves the spinner once the index is ready.
         detail = await data.siteDetail(ref: ref)
         isFavourite = EntityFavourites.isFavouriteSite(
-            identityKey: ref.identityKey, context: modelContext
+            identityKey: detail?.summary.favouriteKey ?? ref.identityKey,
+            context: modelContext
         )
         if let detail { recordView(detail.summary) }
         // Leave the full-screen spinner; sections fill in below.
@@ -688,8 +700,9 @@ struct SiteDetailView: View {
 
     private func toggleFavourite() {
         let name = detail?.summary.displayName ?? ref.identityKey
+        let key = detail?.summary.favouriteKey ?? ref.identityKey
         isFavourite = EntityFavourites.toggleSite(
-            identityKey: ref.identityKey,
+            identityKey: key,
             displayName: name,
             context: modelContext
         )
@@ -697,7 +710,7 @@ struct SiteDetailView: View {
 
     private func recordView(_ summary: SiteSummary) {
         RecentlyViewed.recordSite(
-            identityKey: summary.ref.identityKey,
+            identityKey: summary.favouriteKey,
             displayName: summary.displayName,
             context: modelContext
         )

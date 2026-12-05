@@ -271,13 +271,22 @@ struct SiteBrowserView: View {
                 isLoading = false
                 return
             }
-            let meters = Double(radiusMiles) * NearbyDistance.metersPerMile
-            results = await data.nearbySites(
-                latitude: coordinate.latitude,
-                longitude: coordinate.longitude,
-                radiusMeters: meters,
-                limit: 80
-            )
+            if LocationService.isAnywhereInCountry(radiusMiles) {
+                results = await data.nearbySitesInCountry(
+                    latitude: coordinate.latitude,
+                    longitude: coordinate.longitude,
+                    country: location.countryName,
+                    limit: 80
+                )
+            } else {
+                let meters = Double(radiusMiles) * NearbyDistance.metersPerMile
+                results = await data.nearbySites(
+                    latitude: coordinate.latitude,
+                    longitude: coordinate.longitude,
+                    radiusMeters: meters,
+                    limit: 80
+                )
+            }
             cities = []; countries = []
         case .city:
             if let selectedCity {
