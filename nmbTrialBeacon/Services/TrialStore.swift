@@ -52,10 +52,11 @@ actor TrialStore {
     private static let expectedApplicationID: Int64 = 0x5442_4541
     /// Inclusive schema range this client opens.
     /// Refuse newer (decoder/file mismatch) and older than the floor (unsupported paths).
-    /// v16 = held-back detailed descriptions, and compressed publication text.
-    /// v17 = held-back eligibility criteria. See `IOS_CHANGES_schema_v17.md`.
-    static let minimumSchemaVersion: Int64 = 16
-    static let supportedSchemaVersion: Int64 = 17
+    /// v17 = held-back eligibility criteria.
+    /// v18 = study arms, site-backed hospitals, held-back outcome paragraphs.
+    /// See `IOS_CHANGES_schema_v18.md`.
+    static let minimumSchemaVersion: Int64 = 17
+    static let supportedSchemaVersion: Int64 = 18
 
     private var db: OpaquePointer?
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -147,9 +148,23 @@ actor TrialStore {
     private(set) var detailedDescriptionJSONPath: String?
     /// Schema v17: `trial.eligibility_external`.
     private var hasEligibilityExternal = false
-    /// Schema v17 fetch recipe from `db_metadata`. Empty on v16.
+    /// Schema v17 fetch recipe from `db_metadata`.
     private(set) var eligibilityURLTemplate: String?
     private(set) var eligibilityJSONPath: String?
+    /// Schema v18: `trial.acronym`.
+    private var hasAcronym = false
+    /// Schema v18: hospital name and place live on `site`, not in `detail_z`.
+    private var usesSiteRecords = false
+    /// Schema v18: `trial_site.status` is the visit's own status.
+    private var hasTrialSiteStatus = false
+    /// Schema v18: `trial.outcome_description_external`.
+    private var hasOutcomeDescriptionExternal = false
+    /// Schema v18 fetch recipe from `db_metadata`.
+    private(set) var outcomeDescriptionURLTemplate: String?
+    private(set) var outcomeDescriptionJSONPath: String?
+    /// v17 keeps precomputed site lists. v18 computes them when a hospital is opened.
+    private var hasSiteConditionTable = false
+    private var hasSiteLeadOrganisationTable = false
     /// Populated at open for Data Status / console debugging.
     private(set) var capabilityReport: DatabaseCapabilityReport?
     private var databaseFileURL: URL?
@@ -356,6 +371,19 @@ actor TrialStore {
             loadEligibilityFetch()
             print("ℹ️ [TrialStore] eligibility_external present (schema v17).")
         }
+        hasAcronym = columnExists("trial", "acronym")
+        usesSiteRecords = tableExists("trial_site_contact")
+        hasTrialSiteStatus = columnExists("trial_site", "status")
+        hasSiteConditionTable = tableExists("site_condition")
+        hasSiteLeadOrganisationTable = tableExists("site_lead_organisation")
+        hasOutcomeDescriptionExternal = columnExists("trial", "outcome_description_external")
+        if hasOutcomeDescriptionExternal {
+            loadOutcomeDescriptionFetch()
+            print("ℹ️ [TrialStore] outcome_description_external present (schema v18).")
+        }
+        if usesSiteRecords {
+            print("ℹ️ [TrialStore] hospital names come from site (schema v18).")
+        }
         loadFdaCatalogNorms()
     }
 
@@ -395,6 +423,25 @@ actor TrialStore {
 
     func eligibilityFetchConfig() -> (template: String?, path: String?) {
         (eligibilityURLTemplate, eligibilityJSONPath)
+    }
+
+    /// The registry URL and JSON path for outcome paragraphs this file left out.
+    /// Read once. The value is the outcomes module, not a single string.
+    private func loadOutcomeDescriptionFetch() {
+        guard columnExists("db_metadata", "outcome_description_url_template"),
+              columnExists("db_metadata", "outcome_description_json_path") else { return }
+        let stmt = prepare("""
+            SELECT outcome_description_url_template, outcome_description_json_path
+              FROM db_metadata WHERE id = 1
+            """)
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return }
+        outcomeDescriptionURLTemplate = text(stmt, 0)
+        outcomeDescriptionJSONPath = text(stmt, 1)
+    }
+
+    func outcomeDescriptionFetchConfig() -> (template: String?, path: String?) {
+        (outcomeDescriptionURLTemplate, outcomeDescriptionJSONPath)
     }
 
     /// Ingredient and brand names for “in Drugs@FDA catalog” badges.
@@ -632,7 +679,7 @@ actor TrialStore {
         return result
     }
 
-    /// Schema contract checks. v16–v17 open. Newer files are refused
+    /// Schema contract checks. v17–v18 open. Newer files are refused
     /// (decoder/file mismatch); older files are refused (unsupported paths).
     private func verifyIdentity() throws {
         let appID = pragmaInt("application_id")
@@ -1481,7 +1528,7 @@ actor TrialStore {
                    \(dateAndGenderSQL), std_ages, healthy_volunteers,
                    enrollment_count, why_stopped, lead_sponsor_name,
                    has_results, fda_regulated_drug, has_expanded_access
-                   \(detailColumn)\(externalSQL)\(hasEligibilityExternal ? ", eligibility_external" : "")
+                   \(detailColumn)\(externalSQL)\(hasEligibilityExternal ? ", eligibility_external" : "")\(hasAcronym ? ", acronym" : "")\(hasOutcomeDescriptionExternal ? ", outcome_description_external" : "")
             FROM trial WHERE nct_id = ? LIMIT 1
             """
         let stmt = prepare(sql, [.text(nctId)])
@@ -1538,7 +1585,7 @@ actor TrialStore {
         let expandedCol = fdaCol + 1
         let detailBlobCol = expandedCol + 1
 
-        let packed: PackedDetail
+        var packed: PackedDetail
         if usesDetailBlob {
             if let text = Self.decompressText(blob(stmt, detailBlobCol), dictionary: dictionaries["detail_z"]),
                let data = text.data(using: .utf8) {
@@ -1554,6 +1601,9 @@ actor TrialStore {
                 sponsors: sponsors(trialId: s.trialId)
             )
         }
+        if usesSiteRecords {
+            packed.locations = siteLocations(trialId: s.trialId) + packed.locations
+        }
 
         let hasResults = boolValue(stmt, hasResultsCol)
         let collabs = hasCollaborators ? collaborators(trialId: s.trialId) : []
@@ -1562,14 +1612,17 @@ actor TrialStore {
         let descriptionHeldBack = detailedDescriptionHeldBack(stmt, detailBlobCol: detailBlobCol, text: detailedDescription)
         let eligibilityInfo = eligibility(trialId: s.trialId)
         let criteriaHeldBack = eligibilityCriteriaHeldBack(stmt, detailBlobCol: detailBlobCol, info: eligibilityInfo)
+        let outcomeHeldBack = outcomeDescriptionsHeldBack(stmt, detailBlobCol: detailBlobCol, outcomes: packed.outcomes)
 
         return TrialDetail(
             summary: s,
             officialTitle: officialTitle,
+            acronym: acronymText(stmt, detailBlobCol: detailBlobCol),
             briefSummary: compressedText(stmt, briefCol, column: "brief_summary_z"),
             detailedDescription: detailedDescription,
             detailedDescriptionHeldBack: descriptionHeldBack,
             eligibilityCriteriaHeldBack: criteriaHeldBack,
+            outcomeDescriptionsHeldBack: outcomeHeldBack,
             startDateDisplay: startDateDisplay,
             completionDateDisplay: completionDateDisplay,
             firstPostedDateDisplay: firstPostedDateDisplay,
@@ -1588,6 +1641,7 @@ actor TrialStore {
             conditions: conditions(trialId: s.trialId),
             locations: packed.locations,
             interventions: packed.interventions,
+            arms: packed.arms,
             outcomes: packed.outcomes,
             sponsors: packed.sponsors,
             collaborators: collabs,
@@ -1623,6 +1677,37 @@ actor TrialStore {
         return parts.allSatisfy { ($0 ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
+    /// Columns appended after the detail blob, in select order.
+    private func columnAfterBlob(_ detailBlobCol: Int32, skipping skip: Int) -> Int32 {
+        var col = detailBlobCol
+        if usesDetailBlob { col += 1 }
+        if hasDetailedDescriptionExternal { col += 1 }
+        if hasEligibilityExternal { col += 1 }
+        if skip > 0, hasAcronym { col += 1 }
+        return col
+    }
+
+    private func acronymText(_ stmt: OpaquePointer?, detailBlobCol: Int32) -> String? {
+        guard hasAcronym else { return nil }
+        let raw = text(stmt, columnAfterBlob(detailBlobCol, skipping: 0))
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Flag 1 and a missing paragraph: this file left the registry text out.
+    /// A stored paragraph is shown even if the flag is also set. v17 has no flag.
+    private func outcomeDescriptionsHeldBack(
+        _ stmt: OpaquePointer?,
+        detailBlobCol: Int32,
+        outcomes: [TrialOutcomeInfo]
+    ) -> Bool {
+        guard hasOutcomeDescriptionExternal else { return false }
+        guard boolValue(stmt, columnAfterBlob(detailBlobCol, skipping: 1)) else { return false }
+        return outcomes.contains {
+            ($0.details ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
     private func decodeStdAges(_ stmt: OpaquePointer?, _ i: Int32) -> [String] {
         if usesStdAgesBitmask {
             let bits = Int(int(stmt, i))
@@ -1641,6 +1726,7 @@ actor TrialStore {
     private struct PackedDetail {
         var locations: [TrialLocationInfo] = []
         var interventions: [TrialInterventionInfo] = []
+        var arms: [TrialArmInfo] = []
         var outcomes: [TrialOutcomeInfo] = []
         var sponsors: [TrialSponsorInfo] = []
         var centralContacts: [StudyContact] = []
@@ -1651,6 +1737,9 @@ actor TrialStore {
     /// Schema v15: key `c` is central contacts. Location index 8 is that site's
     /// contacts, and only when the site has one. Indexes 0–7 stay put.
     /// Missing `c` or a missing index 8 means "not in this file".
+    /// Schema v18: key `a` is treatment arms. Intervention index 4 is other
+    /// names, and only when that intervention has one. Key `l` is only a visit
+    /// that never became a site.
     private static func decodePackedDetail(_ json: Data?) -> PackedDetail {
         guard let json,
               let root = try? JSONSerialization.jsonObject(with: json) as? [String: Any] else {
@@ -1672,6 +1761,14 @@ actor TrialStore {
             guard let value else { return nil }
             let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
+        }
+        func strings(_ row: [Any], _ i: Int) -> [String] {
+            guard i < row.count, let values = row[i] as? [Any] else { return [] }
+            return values.compactMap { item in
+                guard let text = item as? String else { return nil }
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
         }
         func contacts(from value: Any?) -> [StudyContact] {
             guard let rows = value as? [[Any]] else { return [] }
@@ -1704,7 +1801,16 @@ actor TrialStore {
         }
         packed.interventions = rows("i").map {
             TrialInterventionInfo(type: str($0, 0), typeDisplay: str($0, 1),
-                                  name: str($0, 2) ?? "", details: str($0, 3))
+                                  name: str($0, 2) ?? "", details: str($0, 3),
+                                  otherNames: strings($0, 4))
+        }
+        packed.arms = rows("a").map { row in
+            TrialArmInfo(
+                label: blank(str(row, 0)) ?? "Arm",
+                type: blank(str(row, 1)),
+                description: blank(str(row, 2)),
+                interventionNames: strings(row, 3)
+            )
         }
         // v9 packs at most the LEAD; ignore any unexpected COLLABORATOR rows.
         packed.sponsors = rows("s").compactMap { row in
@@ -1727,6 +1833,65 @@ actor TrialStore {
         var out: [String] = []
         while sqlite3_step(stmt) == SQLITE_ROW { if let n = text(stmt, 0) { out.append(n) } }
         return out
+    }
+
+    /// Schema v18: the hospital name and place are on `site`. Contacts, when
+    /// the registry has them, are `trial_site_contact`. `detail_z` key `l`
+    /// is appended by the caller for a visit that never became a site.
+    private func siteLocations(trialId: Int64) -> [TrialLocationInfo] {
+        guard hasSites else { return [] }
+        var contactsBySite: [Int64: [StudyContact]] = [:]
+        let contacts = prepare("""
+            SELECT site_id, name, role, phone, phone_ext, email
+              FROM trial_site_contact
+             WHERE trial_id = ?
+             ORDER BY ordinal
+            """, [.int(trialId)])
+        defer { sqlite3_finalize(contacts) }
+        while sqlite3_step(contacts) == SQLITE_ROW {
+            let contact = StudyContact(
+                name: blankText(text(contacts, 1)),
+                role: blankText(text(contacts, 2)),
+                phone: blankText(text(contacts, 3)),
+                phoneExt: blankText(text(contacts, 4)),
+                email: blankText(text(contacts, 5))
+            )
+            guard contact.hasReachableAddress else { continue }
+            contactsBySite[int(contacts, 0), default: []].append(contact)
+        }
+
+        let statusSQL = hasTrialSiteStatus ? "ts.status" : "NULL"
+        let stmt = prepare("""
+            SELECT s.site_id, s.display_name, s.city, s.state, s.country,
+                   s.postal_code, s.latitude, s.longitude, \(statusSQL)
+              FROM trial_site ts
+              JOIN site s ON s.site_id = ts.site_id
+             WHERE ts.trial_id = ?
+             ORDER BY s.display_name COLLATE NOCASE, s.site_id
+            """, [.int(trialId)])
+        defer { sqlite3_finalize(stmt) }
+        var out: [TrialLocationInfo] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let siteId = int(stmt, 0)
+            out.append(TrialLocationInfo(
+                facilityName: blankText(text(stmt, 1)),
+                city: blankText(text(stmt, 2)),
+                state: blankText(text(stmt, 3)),
+                country: blankText(text(stmt, 4)),
+                postalCode: blankText(text(stmt, 5)),
+                status: blankText(text(stmt, 8)),
+                latitude: optionalDouble(stmt, 6),
+                longitude: optionalDouble(stmt, 7),
+                contacts: contactsBySite[siteId] ?? []
+            ))
+        }
+        return out
+    }
+
+    private func blankText(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     /// Schema v1 fallback — unused once `detail_z` is present.
@@ -5111,10 +5276,73 @@ actor TrialStore {
         return out
     }
 
+    /// Schema v18 dropped `site_condition`. Same list, computed when this hospital opens.
+    private func siteTopConditionsComputed(siteId: Int64, limit: Int) -> [SiteConditionCount] {
+        let stmt = prepare("""
+            SELECT condition, trial_count
+            FROM (
+                SELECT c.name AS condition,
+                       COUNT(DISTINCT ts.trial_id) AS trial_count,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY ts.site_id
+                           ORDER BY COUNT(DISTINCT ts.trial_id) DESC, c.name COLLATE NOCASE
+                       ) AS rank
+                  FROM trial_site ts
+                  JOIN condition c ON c.trial_id = ts.trial_id
+                 WHERE ts.site_id = ?
+                 GROUP BY c.name
+            )
+            WHERE rank <= 10
+            """, [.int(siteId)])
+        defer { sqlite3_finalize(stmt) }
+        var out: [SiteConditionCount] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            out.append(SiteConditionCount(
+                condition: text(stmt, 0) ?? "",
+                trialCount: Int(int(stmt, 1))
+            ))
+        }
+        return Array(out.prefix(max(limit, 0)))
+    }
+
+    /// Schema v18 dropped `site_lead_organisation`. Same list, computed when this hospital opens.
+    private func siteLeadOrganisationsComputed(siteId: Int64, limit: Int) -> [SiteLeadOrganisation] {
+        let cap = Int64(min(max(limit, 0), 12))
+        let stmt = prepare("""
+            SELECT o.organisation_id, o.canonical_name, COALESCE(o.organisation_class, ''),
+                   COUNT(DISTINCT ts.trial_id) AS trial_count
+              FROM trial_site ts
+              JOIN trial_organisation tor
+                ON tor.trial_id = ts.trial_id AND tor.role = 'lead_sponsor'
+              JOIN organisation o ON o.organisation_id = tor.organisation_id
+             WHERE ts.site_id = ? AND o.canonical_name != ''
+             GROUP BY o.organisation_id
+             ORDER BY COUNT(DISTINCT ts.trial_id) DESC, o.canonical_name COLLATE NOCASE
+             LIMIT ?
+            """, [.int(siteId), .int(cap)])
+        defer { sqlite3_finalize(stmt) }
+        var out: [SiteLeadOrganisation] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let orgId = int(stmt, 0)
+            let name = text(stmt, 1) ?? ""
+            out.append(SiteLeadOrganisation(
+                displayName: name,
+                organisationClass: text(stmt, 2) ?? "",
+                trialCount: Int(int(stmt, 3)),
+                organisationId: orgId,
+                leadSponsorName: nil
+            ))
+        }
+        return out
+    }
+
     func siteTopConditions(ref: SiteRef, limit: Int) -> [SiteConditionCount] {
         switch resolveSiteRef(ref) {
         case .site(let id):
             guard hasSites else { return [] }
+            if !hasSiteConditionTable {
+                return siteTopConditionsComputed(siteId: id, limit: limit)
+            }
             let stmt = prepare("""
                 SELECT condition, trial_count FROM site_condition
                 WHERE site_id = ? ORDER BY rank LIMIT ?
@@ -5144,6 +5372,9 @@ actor TrialStore {
         switch resolveSiteRef(ref) {
         case .site(let id):
             guard hasSites else { return [] }
+            if !hasSiteLeadOrganisationTable {
+                return siteLeadOrganisationsComputed(siteId: id, limit: limit)
+            }
             let stmt = prepare("""
                 SELECT display_name, organisation_class, trial_count, organisation_id
                 FROM site_lead_organisation

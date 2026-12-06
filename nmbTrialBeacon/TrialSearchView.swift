@@ -20,6 +20,9 @@ struct TrialSearchView: View {
     @Query(sort: \SavedSearch.savedAt, order: .reverse)
     private var savedSearches: [SavedSearch]
 
+    @Query(sort: \WatchlistItem.dateAdded, order: .reverse)
+    private var watchlist: [WatchlistItem]
+
     @Namespace private var detailTransition
     @FocusState private var searchFocused: Bool
 
@@ -90,6 +93,12 @@ struct TrialSearchView: View {
     }
 
     private var isSearching: Bool { !trimmedQuery.isEmpty }
+
+    /// A filtered list, including Your studies, stays inside that set.
+    /// Organisation names are only suggested from an open Discover search.
+    private var suggestsOrganisations: Bool { filter.isEmpty }
+
+    private var watchedIds: Set<String> { Set(watchlist.map(\.nctId)) }
 
     private var canSaveSearch: Bool {
         !filter.isEmpty || !trimmedQuery.isEmpty
@@ -346,7 +355,12 @@ struct TrialSearchView: View {
                 Section {
                     ForEach(results) { trial in
                         NavigationLink(value: trial.nctId) {
-                            TrialSummaryRow(summary: trial, dateKind: rowDateKind, chrome: .plain)
+                            TrialSummaryRow(
+                                summary: trial,
+                                dateKind: rowDateKind,
+                                chrome: .plain,
+                                watched: watchedIds.contains(trial.nctId)
+                            )
                         }
                         .matchedTransitionSource(id: trial.nctId, in: detailTransition)
                         .listRowInsets(EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16))
@@ -410,16 +424,27 @@ struct TrialSearchView: View {
 
         if isSearching {
             if filter.isEmpty { countSearchTotal(query: trimmedQuery, scope: searchScope) }
-            // Organisations first — typing an org name should surface the entity
-            // before the long trial list (e.g. "Pfizer" → Organisation Pfizer).
-            async let orgsTask = data.searchOrganisations(
-                trimmedQuery, category: .all, limit: organisationSuggestionLimit
-            )
-            async let trialsTask = data.search(
-                trimmedQuery, scope: searchScope, filter: filter, sort: sort,
-                offset: 0, limit: pageSize
-            )
-            let (orgs, page) = await (orgsTask, trialsTask)
+            // Organisations first on an open search — typing an org name should
+            // surface the entity before the long trial list (e.g. "Pfizer").
+            // A filtered list, such as Your studies, searches only that set.
+            let orgs: [OrganisationSummary]
+            let page: [TrialSummary]
+            if suggestsOrganisations {
+                async let orgsTask = data.searchOrganisations(
+                    trimmedQuery, category: .all, limit: organisationSuggestionLimit
+                )
+                async let trialsTask = data.search(
+                    trimmedQuery, scope: searchScope, filter: filter, sort: sort,
+                    offset: 0, limit: pageSize
+                )
+                (orgs, page) = await (orgsTask, trialsTask)
+            } else {
+                orgs = []
+                page = await data.search(
+                    trimmedQuery, scope: searchScope, filter: filter, sort: sort,
+                    offset: 0, limit: pageSize
+                )
+            }
             if Task.isCancelled { return }
             organisationHits = orgs
             results = page
@@ -623,9 +648,9 @@ private struct DiscoverChrome: View {
     private var searchPrompt: String {
         switch searchScope {
         case .all: return "Search trials"
-        case .titles: return "Search titles"
+        case .titles: return "Search titles and acronyms"
         case .conditions: return "Search conditions"
-        case .interventions: return "Search interventions"
+        case .interventions: return "Search interventions and arms"
         case .summaries: return "Search summaries"
         case .nctId: return "Search NCT ID"
         }

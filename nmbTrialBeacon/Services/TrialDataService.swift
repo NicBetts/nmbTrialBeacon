@@ -449,6 +449,22 @@ final class TrialDataService {
         return text
     }
 
+    /// Outcome paragraphs fetched earlier for this snapshot.
+    func cachedHeldOutcomes(nctId: String) -> HeldOutcomeDescriptions? {
+        HeldOutcomeStore.text(nctId: nctId, snapshot: descriptionSnapshot)
+    }
+
+    /// Loads paragraphs this file left out. Called when the study opens, not from a button.
+    func fetchHeldOutcomes(nctId: String) async throws -> HeldOutcomeDescriptions {
+        let config = await store.outcomeDescriptionFetchConfig()
+        let template = config.template?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let path = config.path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !template.isEmpty, !path.isEmpty else { throw HeldOutcomeError.unavailable }
+        let text = try await HeldOutcomeFetch.load(nctId: nctId, template: template, path: path)
+        HeldOutcomeStore.save(nctId: nctId, text: text, snapshot: descriptionSnapshot)
+        return text
+    }
+
     /// A study-page update shown earlier for this snapshot. Nil once the database moves on.
     func cachedStudyUpdate(nctId: String) -> StudyFieldUpdate? {
         StudyFieldUpdateStore.record(nctId: nctId, snapshot: descriptionSnapshot)

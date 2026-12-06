@@ -82,6 +82,8 @@ struct TrialSummaryRow: View {
     /// Subtle trailing date; `nil` hides it (e.g. watchlist can omit).
     var dateKind: TrialRowDateKind? = .lastUpdated
     var chrome: TrialSummaryRowChrome = .card
+    /// Filled bookmark when this study is on the watchlist.
+    var watched: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -96,11 +98,20 @@ struct TrialSummaryRow: View {
                 }
             }
 
-            Text(summary.briefTitle)
-                .font(.subheadline).fontWeight(.semibold)
-                .foregroundStyle(.primary)
-                .multilineTextAlignment(.leading)
-                .lineLimit(2)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(summary.briefTitle)
+                    .font(.subheadline).fontWeight(.semibold)
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if watched {
+                    Image(systemName: "bookmark.fill")
+                        .font(.caption)
+                        .foregroundStyle(.blue)
+                        .accessibilityLabel("On watchlist")
+                }
+            }
 
             if showsSnippet, let snippet = summary.summarySnippet, !snippet.isEmpty {
                 Text(snippet)

@@ -8,7 +8,8 @@
 //
 //  Two capabilities:
 //    • a plain-language rewrite of a registry listing, generated from the
-//      record's own text so it can't introduce facts the registry doesn't state;
+//      record's own text and the saved profile comparison so it can't
+//      introduce facts the registry doesn't state;
 //    • turning a sentence like "recruiting phase 3 lung cancer studies in
 //      Spain" into the structured filters the SQL layer already understands.
 //
@@ -25,21 +26,123 @@ import FoundationModels
 
 // MARK: - Generated shapes
 
-/// The explanation shown on a trial. Structured rather than free prose so the
-/// card can lay it out and stream each part in as it arrives.
-@Generable
-struct PlainLanguageSummary: Equatable, Sendable {
-    @Guide(description: "One or two short everyday sentences saying what this listing is studying.")
-    var purpose: String
+/// Three everyday paragraphs for the study screen. The profile notes are
+/// wording context only. They are not an eligibility decision.
+struct StudyReading: Equatable, Sendable {
+    /// What the study is doing.
+    var whatItIs: String
+    /// Status, who the listing describes, and what taking part involves.
+    var keyInfo: String
+    /// How the listing sits beside the saved profile.
+    var profileFit: String
 
-    @Guide(description: "One or two short everyday sentences about who the listing says may take part.")
-    var whoCanJoin: String
+    var spokenText: String {
+        [whatItIs, keyInfo, profileFit]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
+    }
 
-    @Guide(description: "One or two short everyday sentences about what taking part involves, based only on the listing.")
-    var whatIsInvolved: String
+    /// A partial reply, split the same way as a finished reading. Nil until a paragraph starts.
+    static func paragraphs(in text: String) -> StudyReading? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return split(trimmed)
+    }
 
-    @Guide(description: "Two or three short questions someone could ask a clinician about this listing.", .count(2...3))
-    var questionsForYourDoctor: [String]
+    fileprivate static func split(_ trimmed: String) -> StudyReading {
+        let blocks = trimmed
+            .components(separatedBy: "\n\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if blocks.count >= 3 {
+            return StudyReading(
+                whatItIs: blocks[0],
+                keyInfo: blocks[1],
+                profileFit: blocks.dropFirst(2).joined(separator: "\n\n")
+            )
+        }
+        let sentences = trimmed
+            .split(whereSeparator: { $0 == "." || $0 == "!" || $0 == "?" })
+            .map(String.init)
+        let usable = sentences
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if blocks.count < 2, usable.count >= 3 {
+            let firstEnd = max(1, usable.count / 3)
+            let secondEnd = max(firstEnd + 1, (usable.count * 2) / 3)
+            return StudyReading(
+                whatItIs: restore(usable[..<firstEnd]),
+                keyInfo: restore(usable[firstEnd..<secondEnd]),
+                profileFit: restore(usable[secondEnd...])
+            )
+        }
+        return StudyReading(
+            whatItIs: blocks.first ?? trimmed,
+            keyInfo: blocks.count > 1 ? blocks[1] : "",
+            profileFit: ""
+        )
+    }
+
+    private static func restore(_ lines: ArraySlice<String>) -> String {
+        lines.map { $0.hasSuffix(".") ? $0 : $0 + "." }.joined(separator: " ")
+    }
+}
+
+/// Saved profile details used only to shape the wording.
+struct StudyReaderContext: Equatable, Sendable {
+    var line: String
+    var cacheKey: String
+
+    static func make(profile: UserProfile?) -> StudyReaderContext {
+        guard let profile else {
+            return StudyReaderContext(
+                line: "A general reader. No personal details were saved.",
+                cacheKey: "general"
+            )
+        }
+        var parts: [String] = []
+        var key: [String] = []
+        if let years = profile.ageYears, (0...130).contains(years) {
+            parts.append("age \(years)")
+            key.append("age:\(years)")
+        } else if let band = profile.ageBandLabel {
+            parts.append(band)
+            key.append("band:\(band)")
+        }
+        if let sex = sexLabel(profile.gender) {
+            parts.append(sex)
+            key.append("sex:\(sex)")
+        }
+        if let country = profile.country?.trimmingCharacters(in: .whitespacesAndNewlines), !country.isEmpty {
+            parts.append(country)
+            key.append("country:\(country)")
+        }
+        let conditions = profile.conditionsOfInterest
+            .map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .sorted()
+        if !conditions.isEmpty {
+            parts.append("interested in \(conditions.joined(separator: ", "))")
+            key.append("conditions:\(conditions.joined(separator: "|"))")
+        }
+        guard !parts.isEmpty else {
+            return StudyReaderContext(
+                line: "A general reader. No personal details were saved.",
+                cacheKey: "general"
+            )
+        }
+        return StudyReaderContext(line: parts.joined(separator: ", "), cacheKey: key.joined(separator: ";"))
+    }
+
+    private static func sexLabel(_ raw: String?) -> String? {
+        switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+        case "MALE": return "male"
+        case "FEMALE": return "female"
+        case "ALL": return "all sexes"
+        default: return nil
+        }
+    }
 }
 
 /// A search request in the user's own words, pulled apart into the dimensions
@@ -97,13 +200,6 @@ struct SavedSearchTitleSuggestion: Equatable, Sendable {
 final class TrialAIService {
     static let shared = TrialAIService()
 
-    /// Plain-language trial explanations are off for now. Apple Intelligence's
-    /// on-device safety filter consistently refuses clinical-trial / health
-    /// registry text (`.refusal` / `.guardrailViolation`), and there is no
-    /// supported way to opt a third-party app out of that for medical content.
-    /// Smart search stays on — short filter extraction trips it far less often.
-    static let plainLanguageEnabled = false
-
     enum Readiness: Equatable {
         case ready
         case unsupported(String)
@@ -115,13 +211,10 @@ final class TrialAIService {
 
     var isReady: Bool { readiness.isReady }
 
-    /// Whether the detail-screen "In Plain Language" card should appear.
-    var showsPlainLanguage: Bool { Self.plainLanguageEnabled && isReady }
-
     /// Explanations are expensive enough that re-opening a trial should not pay
     /// for one twice. Bounded because a long browsing session would otherwise
     /// hold every trial the user looked at.
-    @ObservationIgnored private var summaryCache: [String: PlainLanguageSummary] = [:]
+    @ObservationIgnored private var summaryCache: [String: StudyReading] = [:]
     @ObservationIgnored private var summaryOrder: [String] = []
     @ObservationIgnored private let summaryCacheLimit = 30
 
@@ -146,11 +239,11 @@ final class TrialAIService {
 
     // MARK: - Plain-language summary
 
-    func cachedSummary(for nctId: String) -> PlainLanguageSummary? { summaryCache[nctId] }
+    func cachedReading(for key: String) -> StudyReading? { summaryCache[key] }
 
-    private func cache(_ summary: PlainLanguageSummary, for nctId: String) {
-        if summaryCache[nctId] == nil { summaryOrder.append(nctId) }
-        summaryCache[nctId] = summary
+    private func cache(_ summary: StudyReading, for key: String) {
+        if summaryCache[key] == nil { summaryOrder.append(key) }
+        summaryCache[key] = summary
         while summaryOrder.count > summaryCacheLimit {
             summaryCache.removeValue(forKey: summaryOrder.removeFirst())
         }
@@ -159,83 +252,107 @@ final class TrialAIService {
     /// Generates the explanation. Uses a full prompt first, then one shorter
     /// retry if Apple Intelligence refuses the medical-ish wording.
     @discardableResult
-    func generateSummary(
+    func generateReading(
         for detail: TrialDetail,
-        onPartial: @escaping (PlainLanguageSummary.PartiallyGenerated) -> Void = { _ in }
-    ) async throws -> PlainLanguageSummary {
+        reader: StudyReaderContext,
+        profile: UserProfile?,
+        cacheKey: String,
+        extraDescription: String?,
+        extraCriteria: String?,
+        onPartial: @escaping (String) -> Void = { _ in }
+    ) async throws -> StudyReading {
         refreshReadiness()
         guard isReady else {
             throw AIFeatureError.unavailable(readinessMessage)
         }
+        let alignment = Self.alignmentNotes(profile: profile, detail: detail)
 
         do {
-            return try await runSummary(for: detail, compact: false, onPartial: onPartial)
+            return try await runReading(
+                for: detail, reader: reader, cacheKey: cacheKey,
+                extraDescription: extraDescription, extraCriteria: extraCriteria,
+                alignment: alignment, compact: false, onPartial: onPartial
+            )
+        } catch AIFeatureError.declined {
+            print("⚠️ [TrialAI] reading declined; retrying with a shorter listing")
+            return try await runReading(
+                for: detail, reader: reader, cacheKey: cacheKey,
+                extraDescription: nil, extraCriteria: nil,
+                alignment: alignment, compact: true, onPartial: onPartial
+            )
         } catch let error as LanguageModelSession.GenerationError {
             switch error {
             case .guardrailViolation, .refusal, .exceededContextWindowSize:
-                print("⚠️ [TrialAI] summary rejected (\(error)); retrying with shorter prompt")
-                return try await runSummary(for: detail, compact: true, onPartial: onPartial)
+                print("⚠️ [TrialAI] reading rejected (\(error)); retrying with shorter prompt")
+                return try await runReading(
+                    for: detail, reader: reader, cacheKey: cacheKey,
+                    extraDescription: nil, extraCriteria: nil,
+                    alignment: alignment, compact: true, onPartial: onPartial
+                )
             default:
                 throw error
             }
         }
     }
 
-    private func runSummary(
+    private func runReading(
         for detail: TrialDetail,
+        reader: StudyReaderContext,
+        cacheKey: String,
+        extraDescription: String?,
+        extraCriteria: String?,
+        alignment: String,
         compact: Bool,
-        onPartial: @escaping (PlainLanguageSummary.PartiallyGenerated) -> Void
-    ) async throws -> PlainLanguageSummary {
-        // Fresh session each attempt — a refused turn left in the transcript
-        // makes the retry more likely to fail again.
-        let session = LanguageModelSession(instructions: Self.summaryInstructions)
-        let prompt = Self.summaryPrompt(for: detail, compact: compact)
+        onPartial: @escaping (String) -> Void
+    ) async throws -> StudyReading {
+        // Structured output always uses the strict guardrail, which refuses a
+        // study listing. Plain-text rewriting is the supported path for this.
+        let session = LanguageModelSession(model: Self.rewritingModel, instructions: Self.summaryInstructions)
+        let prompt = Self.readingPrompt(
+            for: detail, reader: reader, compact: compact,
+            extraDescription: extraDescription, extraCriteria: extraCriteria,
+            alignment: alignment
+        )
+        let options = GenerationOptions(temperature: 0.2, maximumResponseTokens: 720)
+        var latest = ""
 
-        // Stream so the card can fill in, but fall back to a single respond if
-        // the stream ends without a usable value.
         do {
-            let stream = session.streamResponse(
-                to: prompt,
-                generating: PlainLanguageSummary.self,
-                options: GenerationOptions(temperature: 0.2, maximumResponseTokens: 450)
-            )
-            var latest: PlainLanguageSummary.PartiallyGenerated?
+            let stream = session.streamResponse(to: prompt, options: options)
             for try await snapshot in stream {
                 latest = snapshot.content
-                onPartial(snapshot.content)
-            }
-            if let summary = Self.finalize(latest) {
-                cache(summary, for: detail.nctId)
-                return summary
+                onPartial(latest)
             }
         } catch {
             print("⚠️ [TrialAI] stream failed (\(error)); trying one-shot respond")
+            let response = try await LanguageModelSession(model: Self.rewritingModel, instructions: Self.summaryInstructions)
+                .respond(to: prompt, options: options)
+            latest = response.content
+            onPartial(latest)
         }
 
-        let response = try await LanguageModelSession(instructions: Self.summaryInstructions)
-            .respond(
-                to: prompt,
-                generating: PlainLanguageSummary.self,
-                options: GenerationOptions(temperature: 0.2, maximumResponseTokens: 450)
-            )
-        cache(response.content, for: detail.nctId)
-        return response.content
+        guard let reading = Self.reading(from: latest) else { throw AIFeatureError.declined }
+        cache(reading, for: cacheKey)
+        return reading
     }
 
-    private static func finalize(_ partial: PlainLanguageSummary.PartiallyGenerated?) -> PlainLanguageSummary? {
-        guard let partial,
-              let purpose = partial.purpose, !purpose.isEmpty,
-              let whoCanJoin = partial.whoCanJoin, !whoCanJoin.isEmpty,
-              let whatIsInvolved = partial.whatIsInvolved, !whatIsInvolved.isEmpty else {
-            return nil
-        }
-        return PlainLanguageSummary(
-            purpose: purpose,
-            whoCanJoin: whoCanJoin,
-            whatIsInvolved: whatIsInvolved,
-            questionsForYourDoctor: partial.questionsForYourDoctor ?? []
-        )
+    /// The on-device model may still answer with a refusal sentence. That is not a reading.
+    private static func reading(from text: String) -> StudyReading? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isRefusal(trimmed) else { return nil }
+        return StudyReading.split(trimmed)
     }
+
+    private static func isRefusal(_ text: String) -> Bool {
+        guard text.count < 500 else { return false }
+        let lower = text.lowercased()
+        let cues = [
+            "i can't", "i cannot", "i’m sorry", "i'm sorry", "i am sorry",
+            "not able to", "unable to", "cannot provide", "can't help", "cannot help"
+        ]
+        return cues.contains { lower.contains($0) }
+    }
+
+    private static let rewritingModel = SystemLanguageModel(guardrails: .permissiveContentTransformations)
 
     private var readinessMessage: String {
         if case .unsupported(let message) = readiness { return message }
@@ -243,55 +360,186 @@ final class TrialAIService {
     }
 
     private static let summaryInstructions = """
-    You rewrite public research-study listings into plain everyday English for \
-    a general reader.
+    You rewrite a public research-study listing into three short paragraphs of \
+    everyday English.
 
     Rules:
-    - Use only facts stated in the listing text that follows.
-    - Do not add findings, advice, or recommendations.
-    - Do not tell anyone whether to join a study.
-    - Keep each answer to one or two short sentences.
-    - If a detail is missing from the listing, say it is not stated.
+    - Use only facts in the listing and the comparison notes.
+    - The comparison notes line up saved profile details with listed fields. They are not a decision about who may take part.
+    - Do not say the reader qualifies, is eligible, matches the study, is a candidate, or should join.
+    - Do not give advice or recommendations.
+    - Do not number the paragraphs or add headings.
+    - Paragraph 1 says what the study is doing.
+    - Paragraph 2 gives the key information: status, phase, the condition, what is being studied, the ages and sex the listing names, and what taking part involves.
+    - Paragraph 3 sets the listing beside the saved profile. Say where a saved detail lines up with the listing and where it does not. If no personal details were saved, say that.
+    - Separate the paragraphs with a blank line.
+    - If a detail is not in the listing or the notes, leave it out.
     """
 
-    private static func summaryPrompt(for detail: TrialDetail, compact: Bool) -> String {
+    private static func readingPrompt(
+        for detail: TrialDetail,
+        reader: StudyReaderContext,
+        compact: Bool,
+        extraDescription: String?,
+        extraCriteria: String?,
+        alignment: String
+    ) -> String {
         var lines: [String] = []
-        lines.append("Listing title: \(detail.summary.briefTitle)")
+        lines.append("Reader: \(reader.line)")
+        lines.append("Title: \(detail.summary.briefTitle)")
+        if let acronym = detail.acronym, !acronym.isEmpty { lines.append("Short name: \(acronym)") }
+        if let official = detail.officialTitle, official != detail.summary.briefTitle {
+            lines.append("Official title: \(truncate(official, to: 180))")
+        }
         lines.append("Status: \(detail.summary.statusDisplay)")
         if let phase = detail.summary.phaseDisplay { lines.append("Phase: \(phase)") }
         if let type = detail.summary.studyTypeDisplay { lines.append("Type: \(type)") }
 
-        let conditions = detail.conditions.prefix(compact ? 3 : 6)
-        if !conditions.isEmpty {
-            lines.append("Topics: \(conditions.joined(separator: ", "))")
+        let conditions = detail.conditions.prefix(compact ? 3 : 8)
+        if !conditions.isEmpty { lines.append("Conditions: \(conditions.joined(separator: ", "))") }
+
+        let arms = detail.arms.prefix(compact ? 2 : 4)
+        if !arms.isEmpty {
+            let text = arms.map { arm in
+                [arm.label, arm.type, arm.description]
+                    .compactMap { $0 }
+                    .joined(separator: " — ")
+            }.joined(separator: " | ")
+            lines.append("Groups: \(truncate(text, to: compact ? 240 : 500))")
         }
 
-        let interventions = detail.interventions.prefix(compact ? 2 : 4)
+        let interventions = detail.interventions.prefix(compact ? 3 : 6)
         if !interventions.isEmpty {
-            let names = interventions.map(\.name).joined(separator: "; ")
-            lines.append("Approaches named: \(names)")
+            let names = interventions.map { item in
+                item.otherNames.isEmpty ? item.name : "\(item.name) (\(item.otherNames.joined(separator: ", ")))"
+            }.joined(separator: "; ")
+            lines.append("Approaches named: \(truncate(names, to: 300))")
         }
 
+        if let ages = detail.ageRangePhrase { lines.append("Ages listed: \(ages)") }
+        if let sex = detail.genderEligibilityDisplay { lines.append("Sex listed: \(sex)") }
+        if !detail.stdAges.isEmpty {
+            lines.append("Age groups listed: \(detail.stdAges.joined(separator: ", "))")
+        }
+        let countries = uniqueCountries(detail)
+        if !countries.isEmpty {
+            let cap = compact ? 4 : 8
+            let shown = countries.prefix(cap)
+            var place = "Sites listed in: \(shown.joined(separator: ", "))"
+            if countries.count > cap { place += " (and \(countries.count - cap) more)" }
+            lines.append(place)
+        }
         if !compact {
-            let ages = [detail.minAgeDisplay, detail.maxAgeDisplay].compactMap { $0 }
-            if !ages.isEmpty { lines.append("Ages listed: \(ages.joined(separator: " to "))") }
-            if let sex = detail.genderEligibilityDisplay { lines.append("Sex listed: \(sex)") }
-            if let enrollment = detail.enrollmentCount {
-                lines.append("Planned size: \(enrollment)")
+            if let enrollment = detail.enrollmentCount { lines.append("Planned size: \(enrollment)") }
+            if let population = detail.eligibility?.studyPopulation, !population.isEmpty {
+                lines.append("Population note: \(truncate(population, to: 240))")
             }
         }
 
         if let summary = detail.briefSummary, !summary.isEmpty {
-            lines.append("Listing text: \(truncate(summary, to: compact ? 500 : 900))")
+            lines.append("Summary: \(truncate(summary, to: compact ? 420 : 800))")
+        }
+        if !compact, let description = extraDescription ?? detail.detailedDescription, !description.isEmpty {
+            lines.append("Longer description: \(truncate(description, to: 700))")
+        }
+        if !compact, let criteria = extraCriteria ?? detail.eligibility?.inclusion, !criteria.isEmpty {
+            lines.append("Who may take part, from the listing: \(truncate(criteria, to: 360))")
         }
 
-        // Inclusion criteria are the most common safety-filter tripwire, so the
-        // compact retry leaves them out entirely.
-        if !compact, let inclusion = detail.eligibility?.inclusion, !inclusion.isEmpty {
-            lines.append("Who may take part (from listing): \(truncate(inclusion, to: 400))")
+        lines.append("Comparison notes:\n\(alignment)")
+        return "Rewrite this public listing in three short paragraphs:\n\n" + lines.joined(separator: "\n")
+    }
+
+    /// Facts the study page already compares. The model rewrites them. It does not re-decide them.
+    private static func alignmentNotes(profile: UserProfile?, detail: TrialDetail) -> String {
+        var lines = SuitabilityCompare.rows(profile: profile, detail: detail)
+            .filter { $0.kind != .notAssessed }
+            .map { "\($0.title): \($0.detail)" }
+
+        let interests = profile?.conditionsOfInterest
+            .map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .sorted() ?? []
+        let listed = detail.conditions
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if interests.isEmpty {
+            lines.append("Conditions of interest: none are saved in the profile.")
+        } else {
+            lines.append("Conditions of interest saved in the profile: \(interests.joined(separator: ", ")).")
+            if listed.isEmpty {
+                lines.append("This listing does not name a condition.")
+            } else {
+                lines.append("Conditions named by this listing: \(listed.prefix(8).joined(separator: ", ")).")
+                let overlap = interests.filter { interest in
+                    listed.contains { study in namesOverlap(interest, study) }
+                }
+                if overlap.isEmpty {
+                    lines.append("None of the saved condition names appear in this listing's condition names.")
+                } else {
+                    lines.append("Saved condition names that also appear among this listing's condition names: \(overlap.joined(separator: ", ")). That is a name overlap, not a decision about taking part.")
+                }
+            }
         }
 
-        return "Rewrite this public listing in plain English:\n\n" + lines.joined(separator: "\n")
+        if let wanted = profile?.studyTypeInterest?.trimmingCharacters(in: .whitespacesAndNewlines), !wanted.isEmpty {
+            let listedType = detail.summary.studyTypeDisplay ?? "not stated"
+            lines.append("Study type saved in the profile: \(studyTypeName(wanted)). This listing's type: \(listedType).")
+        }
+        if profile?.wantsHealthyVolunteerStudies == true {
+            switch detail.healthyVolunteers {
+            case true:
+                lines.append("The profile asks to keep studies that accept healthy volunteers. This listing says it accepts healthy volunteers.")
+            case false:
+                lines.append("The profile asks to keep studies that accept healthy volunteers. This listing does not say it accepts healthy volunteers.")
+            default:
+                lines.append("The profile asks to keep studies that accept healthy volunteers. This listing does not state that.")
+            }
+        }
+        if let city = profile?.preferredCity?.trimmingCharacters(in: .whitespacesAndNewlines), !city.isEmpty {
+            let hit = detail.locations.contains {
+                $0.city?.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(city) == .orderedSame
+            }
+            if hit {
+                lines.append("A listed site names \(city), the city saved in the profile. That is not a promise of a place to enrol.")
+            } else if !detail.locations.isEmpty {
+                lines.append("The profile names \(city). None of the listed sites use that city name.")
+            }
+        }
+        lines.append("Inclusion and exclusion criteria were not compared with the profile.")
+        return lines.joined(separator: "\n")
+    }
+
+    private static func uniqueCountries(_ detail: TrialDetail) -> [String] {
+        var seen = Set<String>()
+        var ordered: [String] = []
+        for location in detail.locations {
+            guard let country = location.country?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !country.isEmpty else { continue }
+            let key = country.lowercased()
+            if seen.insert(key).inserted { ordered.append(country) }
+        }
+        return ordered.sorted()
+    }
+
+    private static func namesOverlap(_ saved: String, _ listed: String) -> Bool {
+        let a = saved.trimmingCharacters(in: .whitespacesAndNewlines)
+        let b = listed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard a.count >= 4, b.count >= 4 else {
+            return a.caseInsensitiveCompare(b) == .orderedSame
+        }
+        return a.caseInsensitiveCompare(b) == .orderedSame
+            || b.localizedCaseInsensitiveContains(a)
+            || a.localizedCaseInsensitiveContains(b)
+    }
+
+    private static func studyTypeName(_ code: String) -> String {
+        switch code.uppercased() {
+        case "INTERVENTIONAL": return "interventional"
+        case "OBSERVATIONAL": return "observational"
+        case "EXPANDED_ACCESS": return "expanded access"
+        default: return code.replacingOccurrences(of: "_", with: " ").lowercased()
+        }
     }
 
     private static func truncate(_ text: String, to limit: Int) -> String {
@@ -537,8 +785,23 @@ final class TrialAIService {
     // MARK: - User-facing errors
 
     /// Turns Foundation Models errors into something a person can act on.
+    static func readingFailureMessage(for error: Error) -> String {
+        if let generation = error as? LanguageModelSession.GenerationError {
+            switch generation {
+            case .guardrailViolation, .refusal:
+                return "Apple Intelligence wouldn’t rewrite this study. The study page is unchanged."
+            default:
+                break
+            }
+        }
+        return userMessage(for: error)
+    }
+
     static func userMessage(for error: Error) -> String {
         if let feature = error as? AIFeatureError {
+            if case .declined = feature {
+                return "Apple Intelligence wouldn’t rewrite this study. The study page is unchanged."
+            }
             return feature.localizedDescription
         }
         if let generation = error as? LanguageModelSession.GenerationError {
@@ -570,11 +833,13 @@ final class TrialAIService {
 enum AIFeatureError: LocalizedError {
     case unavailable(String)
     case incomplete
+    case declined
 
     var errorDescription: String? {
         switch self {
         case .unavailable(let message): return message
         case .incomplete: return "The model stopped before finishing. Try again."
+        case .declined: return "Apple Intelligence wouldn’t rewrite this study. The study page is unchanged."
         }
     }
 }

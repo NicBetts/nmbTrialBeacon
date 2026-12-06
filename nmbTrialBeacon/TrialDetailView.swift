@@ -10,6 +10,7 @@
 import SwiftUI
 import SwiftData
 import MapKit
+import AVFoundation
 
 struct TrialDetailView: View {
     let nctId: String
@@ -30,9 +31,12 @@ struct TrialDetailView: View {
     @State private var heldCriteria: String?
     @State private var heldCriteriaLoading = false
     @State private var heldCriteriaError: String?
+    @State private var heldOutcomes: HeldOutcomeDescriptions?
+    @State private var heldOutcomesError: String?
     @State private var isLoading = true
     @State private var watchlistItem: WatchlistItem?
     @State private var showingNotes = false
+    @State private var showingReading = false
     @State private var publications: [TrialPublication] = []
     @State private var fdaIngredients: [TrialFDAIngredient] = []
     @State private var fdaSheet: FDASheetRoute?
@@ -70,9 +74,9 @@ struct TrialDetailView: View {
     private var availableSections: [TrialSection] {
         guard let detail else { return [] }
         var sections: [TrialSection] = [.overview]
-        if TrialAIService.shared.showsPlainLanguage { sections.append(.explain) }
         sections.append(contentsOf: [.study, .eligibility])
         if !detail.conditions.isEmpty { sections.append(.conditions) }
+        if !detail.arms.isEmpty { sections.append(.arms) }
         if !detail.interventions.isEmpty { sections.append(.interventions) }
         if !detail.outcomes.isEmpty { sections.append(.outcomes) }
         if detail.results != nil { sections.append(.results) }
@@ -230,10 +234,6 @@ struct TrialDetailView: View {
                         ProfileComparisonCard(detail: detail, profile: profiles.first)
                             .trialSection(.profile, visible: $visibleSections)
                     }
-                    if TrialAIService.shared.showsPlainLanguage {
-                        PlainLanguageCard(detail: detail)
-                            .trialSection(.explain, visible: $visibleSections)
-                    }
                     StudyInformationCard(detail: detail)
                         .trialSection(.study, visible: $visibleSections)
                     EligibilityCard(
@@ -249,6 +249,10 @@ struct TrialDetailView: View {
                         ConditionsCard(conditions: detail.conditions)
                             .trialSection(.conditions, visible: $visibleSections)
                     }
+                    if !detail.arms.isEmpty {
+                        ArmsCard(arms: detail.arms)
+                            .trialSection(.arms, visible: $visibleSections)
+                    }
                     if !detail.interventions.isEmpty {
                         InterventionsCard(
                             interventions: detail.interventions,
@@ -259,7 +263,10 @@ struct TrialDetailView: View {
                         .trialSection(.interventions, visible: $visibleSections)
                     }
                     if !detail.outcomes.isEmpty {
-                        OutcomesCard(outcomes: detail.outcomes)
+                        OutcomesCard(
+                            outcomes: heldOutcomes?.applied(to: detail.outcomes) ?? detail.outcomes,
+                            error: heldOutcomesError
+                        )
                             .trialSection(.outcomes, visible: $visibleSections)
                     }
                     if let results = detail.results {
@@ -352,41 +359,30 @@ struct TrialDetailView: View {
         .appHaptic(.impact(weight: .light), trigger: isWatched) { _, watched in !watched }
         .navigationTitle(nctId)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            // Grouped into one glass capsule; share sits in its own so the
-            // destructive-free actions read as a set.
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    toggleWatch()
-                } label: {
-                    Label(isWatched ? "Remove from watchlist" : "Add to watchlist",
-                          systemImage: isWatched ? "bookmark.fill" : "bookmark")
-                        .contentTransition(.symbolEffect(.replace))
-                }
-                .tint(isWatched ? .blue : .primary)
-
-                Button {
-                    showingNotes = true
-                } label: {
-                    Label(hasNotes ? "Edit notes" : "Add notes",
-                          systemImage: hasNotes ? "note.text" : "square.and.pencil")
-                }
-                .tint(hasNotes ? .orange : .primary)
-            }
-            ToolbarSpacer(.fixed, placement: .topBarTrailing)
-            ToolbarItem(placement: .topBarTrailing) {
-                ShareLink(
-                    item: shareText,
-                    subject: Text(shareTitle),
-                    preview: SharePreview(shareTitle, image: Image("AppLogo"))
-                ) {
-                    Label("Share", systemImage: "square.and.arrow.up")
-                }
-            }
-        }
+        .modifier(StudyToolbar(
+            isWatched: isWatched,
+            hasNotes: hasNotes,
+            shareTitle: shareTitle,
+            shareText: shareText,
+            canExplain: presentedDetail != nil,
+            onWatch: toggleWatch,
+            onNotes: { showingNotes = true },
+            onExplain: { showingReading = true }
+        ))
         .sheet(isPresented: $showingNotes) {
             NotesEditView(initialNotes: watchlistItem?.notes ?? "", onSave: saveNotes)
                 .presentationDetents([.medium, .large])
+        }
+        .sheet(isPresented: $showingReading) {
+            if let detail = presentedDetail {
+                StudyReadingSheet(
+                    detail: detail,
+                    reader: StudyReaderContext.make(profile: profiles.first),
+                    profile: profiles.first,
+                    extraDescription: heldDescription,
+                    extraCriteria: heldCriteria
+                )
+            }
         }
         .sheet(item: $fdaSheet) { route in
             switch route {
@@ -418,6 +414,8 @@ struct TrialDetailView: View {
             heldCriteria = data.cachedHeldCriteria(nctId: nctId)
             heldCriteriaError = nil
             heldCriteriaLoading = false
+            heldOutcomes = data.cachedHeldOutcomes(nctId: nctId)
+            heldOutcomesError = nil
             appliedDetail = nil
             await data.waitUntilReady()
             let loaded = await data.detail(nctId: nctId)
@@ -432,10 +430,22 @@ struct TrialDetailView: View {
                 selectFirstRecruitingLocation()
                 async let enrichment: Void = loadV13Enrichment(trialId: loaded.summary.trialId)
                 async let dateCheck: Void = live.probe(nctId: nctId)
-                _ = await (enrichment, dateCheck)
+                async let outcomeText: Void = loadHeldOutcomes(needed: loaded.outcomeDescriptionsHeldBack)
+                _ = await (enrichment, dateCheck, outcomeText)
                 return
             }
             await loadRegistryOnlyStudy()
+        }
+    }
+
+    private func loadHeldOutcomes(needed: Bool) async {
+        guard needed, heldOutcomes == nil else { return }
+        do {
+            heldOutcomes = try await data.fetchHeldOutcomes(nctId: nctId)
+        } catch is CancellationError {
+            return
+        } catch {
+            heldOutcomesError = error.localizedDescription
         }
     }
 
@@ -644,7 +654,7 @@ struct TrialDetailView: View {
 /// meant a long scroll and a lot of guessing. Each section is addressable, and
 /// the rail on the trailing edge jumps straight to it.
 enum TrialSection: Hashable, Identifiable, CaseIterable {
-    case overview, explain, study, profile, eligibility, conditions, interventions
+    case overview, explain, study, profile, eligibility, conditions, arms, interventions
     case outcomes, results, publications, sponsors, locations, summary, description, links
 
     var id: Self { self }
@@ -657,6 +667,7 @@ enum TrialSection: Hashable, Identifiable, CaseIterable {
         case .profile:       return "My profile"
         case .eligibility:   return "Eligibility"
         case .conditions:    return "Medical conditions"
+        case .arms:          return "Study arms"
         case .interventions: return "Interventions"
         case .outcomes:      return "Study outcomes"
         case .results:       return "Results"
@@ -679,6 +690,7 @@ enum TrialSection: Hashable, Identifiable, CaseIterable {
         case .profile:       return "person.text.rectangle"
         case .eligibility:   return "checkmark.circle"
         case .conditions:    return "cross.case"
+        case .arms:          return "person.2"
         case .interventions: return "pills"
         case .outcomes:      return "target"
         case .results:       return "chart.bar.doc.horizontal"
@@ -798,157 +810,261 @@ private struct SectionJumpRail: View {
     }
 }
 
-// MARK: - Plain-language explanation
+// MARK: - Study toolbar
 
-/// Registry text is written for investigators, not for the people a trial is
-/// recruiting. This rewrites the record in ordinary language using the on-device
-/// model — nothing is sent anywhere, and it is opt-in per trial because
-/// generating it takes a few seconds of compute.
-private struct PlainLanguageCard: View {
-    let detail: TrialDetail
+/// iOS 27 keeps the bookmark pinned and puts the other actions in the system
+/// overflow menu. iOS 26 has no overflow menu, so the same actions sit in a
+/// More menu beside the bookmark.
+private struct StudyToolbar: ViewModifier {
+    let isWatched: Bool
+    let hasNotes: Bool
+    let shareTitle: String
+    let shareText: String
+    let canExplain: Bool
+    let onWatch: () -> Void
+    let onNotes: () -> Void
+    let onExplain: () -> Void
 
-    private enum Phase: Equatable {
-        case idle, running, done, failed(String)
-    }
-
-    @State private var phase: Phase = .idle
-    @State private var draft: PlainLanguageSummary.PartiallyGenerated?
-    @State private var finished: PlainLanguageSummary?
-
-    private var ai: TrialAIService { .shared }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            header
-
-            switch phase {
-            case .idle:
-                Text("Rewrite this record in everyday language, on your device.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                Button {
-                    Task { await generate() }
-                } label: {
-                    Label("Explain this trial", systemImage: "sparkles")
-                        .frame(maxWidth: .infinity)
+    func body(content: Content) -> some View {
+        if #available(iOS 27, *) {
+            content
+                .toolbar {
+                    ToolbarItem(placement: .topBarPinnedTrailing) { watchButton }
                 }
-                .font(.callout.weight(.medium))
-                .buttonStyle(.glassProminent)
-
-            case .running, .done:
-                explanation(purpose: finished?.purpose ?? draft?.purpose,
-                            whoCanJoin: finished?.whoCanJoin ?? draft?.whoCanJoin,
-                            whatIsInvolved: finished?.whatIsInvolved ?? draft?.whatIsInvolved,
-                            questions: finished?.questionsForYourDoctor ?? draft?.questionsForYourDoctor ?? [])
-
-            case .failed(let message):
-                Label(message, systemImage: "exclamationmark.triangle")
-                    .font(.footnote)
-                    .foregroundStyle(.orange)
-                Button("Try again") { Task { await generate() } }
-                    .font(.callout.weight(.medium))
-                    .buttonStyle(.glass)
-            }
-
-            if phase == .done {
-                Text("Written on this device from the registry record. It can get things wrong — check anything that matters with your doctor.")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            }
-        }
-        .cardStyle()
-        .animation(.smooth(duration: 0.3), value: phase)
-        .task(id: detail.nctId) { adoptCachedSummary() }
-    }
-
-    private var header: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "sparkles")
-                .foregroundStyle(.blue)
-                .font(.title3)
-                .symbolEffect(.variableColor.iterative, isActive: phase == .running)
-            Text("In Plain Language")
-                .font(.title3.weight(.semibold))
-            Spacer()
-            if phase == .running {
-                ProgressView().controlSize(.small)
-            } else if phase == .done {
-                Button {
-                    Task { await generate() }
-                } label: {
-                    Label("Regenerate", systemImage: "arrow.clockwise")
-                        .labelStyle(.iconOnly)
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .accessibilityLabel("Regenerate explanation")
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func explanation(purpose: String?, whoCanJoin: String?,
-                             whatIsInvolved: String?, questions: [String]) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            paragraph("What it's testing", purpose)
-            paragraph("Who it's looking for", whoCanJoin)
-            paragraph("What taking part involves", whatIsInvolved)
-
-            if !questions.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Questions for your doctor")
-                        .font(.subheadline.weight(.semibold))
-                    ForEach(Array(questions.enumerated()), id: \.offset) { _, question in
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Image(systemName: "questionmark.circle")
-                                .font(.caption)
-                                .foregroundStyle(.blue)
-                            Text(question)
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                .toolbarOverflowMenu { overflowActions }
+        } else {
+            content.toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    watchButton
+                    Menu {
+                        overflowActions
+                    } label: {
+                        Label("More", systemImage: "ellipsis")
                     }
                 }
             }
         }
     }
 
+    private var watchButton: some View {
+        Button(action: onWatch) {
+            Label(isWatched ? "Remove from watchlist" : "Add to watchlist",
+                  systemImage: isWatched ? "bookmark.fill" : "bookmark")
+                .contentTransition(.symbolEffect(.replace))
+        }
+        .tint(isWatched ? .blue : .primary)
+    }
+
     @ViewBuilder
-    private func paragraph(_ title: String, _ text: String?) -> some View {
-        if let text, !text.isEmpty {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.subheadline.weight(.semibold))
-                Text(text)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+    private var overflowActions: some View {
+        Button(action: onExplain) {
+            Label("Explain this study", systemImage: "sparkles")
+        }
+        .disabled(!canExplain)
+        Button(action: onNotes) {
+            Label(hasNotes ? "Edit notes" : "Add notes",
+                  systemImage: hasNotes ? "note.text" : "square.and.pencil")
+        }
+        ShareLink(
+            item: shareText,
+            subject: Text(shareTitle),
+            preview: SharePreview(shareTitle, image: Image("AppLogo"))
+        ) {
+            Label("Share", systemImage: "square.and.arrow.up")
+        }
+    }
+}
+
+// MARK: - Plain-language reading
+
+/// Three paragraphs written on device from the study page. Listen reads them aloud.
+private struct StudyReadingSheet: View {
+    let detail: TrialDetail
+    let reader: StudyReaderContext
+    let profile: UserProfile?
+    var extraDescription: String?
+    var extraCriteria: String?
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var phase: Phase = .idle
+    @State private var draftText = ""
+    @State private var finished: StudyReading?
+    @State private var speaker = ReadingSpeaker()
+
+    private enum Phase: Equatable {
+        case idle, running, done, failed(String)
+    }
+
+    private var ai: TrialAIService { .shared }
+
+    private var cacheKey: String {
+        let day = StudyFieldUpdate.utcDay(detail.summary.lastUpdatePostDate)
+        let extra = [extraDescription, extraCriteria]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .map(\.count)
+            .map(String.init)
+            .joined(separator: "-")
+        return "\(detail.nctId)|\(day)|\(reader.cacheKey)|x\(extra)|3"
+    }
+
+    private var spokenText: String { finished?.spokenText ?? "" }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    switch phase {
+                    case .idle, .running:
+                        if draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            ProgressView("Writing…")
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.top, 32)
+                        }
+                    case .failed(let message):
+                        ContentUnavailableView {
+                            Label("Couldn’t write this", systemImage: "sparkles")
+                        } description: {
+                            Text(message)
+                        } actions: {
+                            Button("Try again") { Task { await generate() } }
+                                .buttonStyle(.bordered)
+                        }
+                    case .done:
+                        EmptyView()
+                    }
+
+                    let shown = finished ?? StudyReading.paragraphs(in: draftText)
+                    paragraph(shown?.whatItIs)
+                    paragraph(shown?.keyInfo)
+                    paragraph(shown?.profileFit)
+
+                    if phase == .done {
+                        Text(footnote)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button {
+                            speaker.toggle(spokenText)
+                        } label: {
+                            Label(speaker.speaking ? "Stop" : "Listen",
+                                  systemImage: speaker.speaking ? "stop.fill" : "speaker.wave.2")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(spokenText.isEmpty)
+                    }
+                }
+                .padding(20)
             }
-            .transition(.opacity)
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle("In plain language")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+                if phase == .done {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            speaker.stop()
+                            Task { await generate() }
+                        } label: {
+                            Label("Write again", systemImage: "arrow.clockwise")
+                        }
+                    }
+                }
+            }
+        }
+        .task(id: cacheKey) { await load() }
+        .onDisappear { speaker.stop() }
+    }
+
+    private var footnote: String {
+        reader.cacheKey == "general"
+            ? "Written on this device from this study page. It does not decide eligibility."
+            : "Written on this device from this study page, using the details saved in your profile. It does not decide eligibility."
+    }
+
+    @ViewBuilder
+    private func paragraph(_ text: String?) -> some View {
+        if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            Text(text)
+                .font(.body)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    private func adoptCachedSummary() {
-        guard let cached = ai.cachedSummary(for: detail.nctId) else { return }
-        finished = cached
-        phase = .done
+    private func load() async {
+        if let cached = ai.cachedReading(for: cacheKey) {
+            finished = cached
+            phase = .done
+            return
+        }
+        await generate()
     }
 
     private func generate() async {
-        draft = nil
+        speaker.stop()
+        draftText = ""
         finished = nil
         phase = .running
         do {
-            let summary = try await ai.generateSummary(for: detail) { partial in
-                draft = partial
+            let reading = try await ai.generateReading(
+                for: detail,
+                reader: reader,
+                profile: profile,
+                cacheKey: cacheKey,
+                extraDescription: extraDescription,
+                extraCriteria: extraCriteria
+            ) { partial in
+                draftText = partial
             }
-            finished = summary
+            finished = reading
             phase = .done
+        } catch is CancellationError {
+            return
         } catch {
-            draft = nil
-            print("❌ [TrialAI] summary failed: \(error)")
-            phase = .failed(TrialAIService.userMessage(for: error))
+            draftText = ""
+            phase = .failed(TrialAIService.readingFailureMessage(for: error))
         }
+    }
+}
+
+@MainActor
+@Observable
+private final class ReadingSpeaker: NSObject, AVSpeechSynthesizerDelegate {
+    private let synth = AVSpeechSynthesizer()
+    var speaking = false
+
+    override init() {
+        super.init()
+        synth.delegate = self
+    }
+
+    func toggle(_ text: String) {
+        if synth.isSpeaking {
+            stop()
+            return
+        }
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+        speaking = true
+        synth.speak(utterance)
+    }
+
+    func stop() {
+        synth.stopSpeaking(at: .immediate)
+        speaking = false
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        Task { @MainActor in self.speaking = false }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        Task { @MainActor in self.speaking = false }
     }
 }
 
@@ -996,6 +1112,12 @@ private struct TrialHeaderCard: View {
             Text(detail.summary.briefTitle)
                 .font(.title2.bold())
                 .multilineTextAlignment(.leading)
+
+            if let acronym = detail.acronym, !acronym.isEmpty {
+                Text(acronym)
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
+            }
 
             nctNumber
 
@@ -1212,8 +1334,7 @@ private struct EligibilityCard: View {
 
     var body: some View {
         SectionCard(title: "Eligibility", icon: "checkmark.circle") {
-            let ages = [detail.minAgeDisplay, detail.maxAgeDisplay].compactMap { $0 }
-            DetailRow(label: "Age range", value: ages.isEmpty ? nil : ages.joined(separator: " – "))
+            DetailRow(label: "Age range", value: detail.ageRangePhrase)
             if !detail.stdAges.isEmpty {
                 HStack(spacing: 6) {
                     Spacer(minLength: 0)
@@ -1478,6 +1599,12 @@ private struct InterventionsCard: View {
                     Text(d).font(.caption).foregroundStyle(.secondary)
                         .multilineTextAlignment(.leading)
                 }
+                if !i.otherNames.isEmpty {
+                    Text("Also known as \(i.otherNames.joined(separator: ", "))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -1495,8 +1622,47 @@ private struct InterventionsCard: View {
     }
 }
 
+private struct ArmsCard: View {
+    let arms: [TrialArmInfo]
+
+    var body: some View {
+        SectionCard(title: "Study arms", icon: "person.2") {
+            ForEach(arms) { arm in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(arm.label)
+                        .font(.callout).fontWeight(.medium)
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.leading)
+                    if let type = arm.type, !type.isEmpty {
+                        Text(type.replacingOccurrences(of: "_", with: " ").capitalized)
+                            .font(.caption).fontWeight(.semibold)
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(Color.purple.opacity(0.15), in: Capsule())
+                            .foregroundStyle(.purple)
+                    }
+                    if let description = arm.description, !description.isEmpty {
+                        Text(description)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.leading)
+                    }
+                    if !arm.interventionNames.isEmpty {
+                        Text(arm.interventionNames.joined(separator: ", "))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.leading)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 4)
+            }
+        }
+    }
+}
+
 private struct OutcomesCard: View {
     let outcomes: [TrialOutcomeInfo]
+    var error: String?
 
     @State private var showSecondary = false
 
@@ -1556,6 +1722,12 @@ private struct OutcomesCard: View {
                     .foregroundStyle(.secondary)
                     .padding(.top, 4)
                 }
+            }
+            if let error {
+                Text(error)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

@@ -93,7 +93,7 @@ enum SuitabilityCompare {
             )
         }
         if minimum != nil || maximum != nil {
-            let window = [detail.minAgeDisplay, detail.maxAgeDisplay].compactMap { $0 }.joined(separator: " – ")
+            let window = detail.ageRangePhrase ?? "an age"
             return SuitabilityRow(
                 title: "Age",
                 detail: "Your saved age is \(years). This study lists \(window).",

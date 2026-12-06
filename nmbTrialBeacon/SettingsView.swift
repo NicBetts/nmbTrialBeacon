@@ -9,7 +9,6 @@ import UIKit
 
 struct SettingsView: View {
     @Environment(TrialDataService.self) private var data
-    @Environment(SyncService.self) private var sync
     @Environment(AIMatchingService.self) private var ai
     @Environment(LocationService.self) private var location
     @Environment(BiometricLockService.self) private var biometricLock
@@ -27,7 +26,6 @@ struct SettingsView: View {
     @AppStorage(ConditionDomainIcons.enabledKey) private var conditionDomainIconsEnabled = false
     @AppStorage(AppHaptics.enabledKey) private var hapticsEnabled = true
 
-    @State private var isSyncing = false
     @State private var isUpdatingBiometricToggle = false
     @State private var showingConditionPicker = false
     @State private var showingCityPicker = false
@@ -298,26 +296,6 @@ struct SettingsView: View {
 
     private var dataSection: some View {
         Section {
-            Button(action: performSync) {
-                HStack {
-                    Label {
-                        Text(isSyncing ? "Checking…" : "Check for Updates")
-                    } icon: {
-                        if isSyncing {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                    }
-                    Spacer(minLength: 0)
-                    if let last = sync.lastSyncDate {
-                        Text(last.formatted(date: .abbreviated, time: .omitted))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-            .disabled(isSyncing)
-
             NavigationLink {
                 SettingsDataView()
             } label: {
@@ -439,14 +417,6 @@ struct SettingsView: View {
         modelContext.delete(condition)
         try? modelContext.save()
         ai.invalidateRecommendationsCache()
-    }
-
-    private func performSync() {
-        Task {
-            isSyncing = true
-            defer { isSyncing = false }
-            try? await sync.performSync()
-        }
     }
 }
 

@@ -93,6 +93,17 @@ struct TrialInterventionInfo: Identifiable, Sendable, Hashable {
     let typeDisplay: String?
     let name: String
     let details: String?
+    /// Schema v18. Sponsor brands and codes. Empty when this intervention has none.
+    var otherNames: [String] = []
+}
+
+/// Schema v18 `detail_z` key `a`. The regimen is usually written here.
+struct TrialArmInfo: Identifiable, Sendable, Hashable {
+    let id = UUID()
+    let label: String
+    let type: String?
+    let description: String?
+    let interventionNames: [String]
 }
 
 struct TrialOutcomeInfo: Identifiable, Sendable, Hashable {
@@ -100,7 +111,7 @@ struct TrialOutcomeInfo: Identifiable, Sendable, Hashable {
     let type: String
     let measure: String
     let timeFrame: String?
-    let details: String?
+    var details: String?
 }
 
 struct TrialSponsorInfo: Identifiable, Sendable, Hashable {
@@ -163,6 +174,8 @@ struct TrialEligibilityInfo: Sendable, Hashable {
 struct TrialDetail: Identifiable, Sendable {
     let summary: TrialSummary
     let officialTitle: String?
+    /// Schema v18. Nil when the registry has none, and on v17.
+    let acronym: String?
     let briefSummary: String?          // decompressed from brief_summary_z
     let detailedDescription: String?   // decompressed from detailed_description_z
     /// Schema v16: the registry has a description and this file left it out.
@@ -171,6 +184,9 @@ struct TrialDetail: Identifiable, Sendable {
     /// Schema v17: the registry has eligibility criteria and this file left them out.
     /// Stored criteria are shown even if the flag was also set. v16 has no flag.
     let eligibilityCriteriaHeldBack: Bool
+    /// Schema v18: at least one outcome paragraph was left out of this file.
+    /// The measure and time frame stay. The paragraph is loaded when the study opens.
+    let outcomeDescriptionsHeldBack: Bool
     /// Formatted from epoch + `date_precision` in UTC (schema v4); legacy files
     /// still supply the old `*_date_display` strings.
     let startDateDisplay: String?
@@ -195,6 +211,8 @@ struct TrialDetail: Identifiable, Sendable {
     let conditions: [String]
     let locations: [TrialLocationInfo]
     let interventions: [TrialInterventionInfo]
+    /// Schema v18 treatment groups. Empty on v17.
+    let arms: [TrialArmInfo]
     let outcomes: [TrialOutcomeInfo]
     /// Lead sponsor rows from `detail_z` `"s"` (v9: lead-only).
     let sponsors: [TrialSponsorInfo]
@@ -208,6 +226,25 @@ struct TrialDetail: Identifiable, Sendable {
 
     var id: Int64 { summary.trialId }
     var nctId: String { summary.nctId }
+
+    /// A missing maximum means "and older". A missing minimum means "up to".
+    /// Showing only the number makes those two cases look the same.
+    var ageRangePhrase: String? {
+        func clean(_ value: String?) -> String? {
+            let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        switch (clean(minAgeDisplay), clean(maxAgeDisplay)) {
+        case let (minimum?, maximum?):
+            return "\(minimum) – \(maximum)"
+        case let (minimum?, nil):
+            return "\(minimum) and older"
+        case let (nil, maximum?):
+            return "Up to \(maximum)"
+        case (nil, nil):
+            return nil
+        }
+    }
 }
 
 // MARK: - Filtering & sorting
@@ -567,6 +604,8 @@ enum TrialSort: String, Sendable, Equatable, Hashable, Codable {
 /// Which `trial_fts` columns a Discover search hits.
 /// Schema v7 indexes full `brief_summary` as well; eligibility / detailed
 /// description remain outside the index.
+/// Schema v18 copies an acronym into `official_title`, and arm text plus
+/// intervention other names into `interventions`. No new FTS column.
 enum TrialSearchScope: String, CaseIterable, Sendable, Identifiable {
     case all = "All fields"
     case titles = "Titles"
@@ -942,7 +981,7 @@ enum MatchQuality: String, Sendable {
 enum TrialDataError: LocalizedError {
     case databaseNotFound
     case openFailed(String)
-    /// `user_version` outside the client’s supported inclusive range (currently v16–v17).
+    /// `user_version` outside the client’s supported inclusive range (currently v17–v18).
     case unsupportedSchema(found: Int64, minimum: Int64, maximum: Int64)
     case notReady
 
